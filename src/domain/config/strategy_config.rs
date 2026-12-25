@@ -274,6 +274,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn training_data_is_only_collected_on_request() {
+        assert!(!StrategyConfig::default().enable_ml_data_collection);
+    }
+
+    #[test]
     fn test_valid_config() {
         let config = StrategyConfig {
             fast_sma_period: 20,
