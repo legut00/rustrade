@@ -30,6 +30,9 @@ pub struct EvaluationInput<'a> {
     pub execution_service: &'a Arc<dyn ExecutionService>,
     pub has_position: bool,
     pub strategy_signal: Option<crate::application::strategies::Signal>,
+    /// The signal is a protective exit (stop hit): it is never filtered by cooldown,
+    /// expectancy, minimum hold time or profitability.
+    pub is_risk_exit: bool,
 }
 
 impl TradeEvaluator {
@@ -40,12 +43,46 @@ impl TradeEvaluator {
         }
     }
 
+    /// Build the market sell for a protective exit. Only two things can stop it: having no
+    /// position, or an exit already in flight.
+    async fn propose_risk_exit(
+        &self,
+        context: &mut SymbolContext,
+        input: EvaluationInput<'_>,
+    ) -> Option<TradeProposal> {
+        if !input.has_position || context.position_manager.pending_order == Some(OrderSide::Sell) {
+            return None;
+        }
+        context.position_manager.last_signal_time = input.timestamp;
+
+        let signal = input.strategy_signal.unwrap_or_else(|| {
+            crate::application::strategies::Signal::sell("Protective exit".to_string())
+        });
+        let mut proposal = self
+            .signal_processor
+            .build_proposal(
+                &context.config,
+                input.execution_service,
+                input.symbol.to_string(),
+                signal,
+                input.price,
+                input.timestamp,
+            )
+            .await?;
+        proposal.order_type = OrderType::Market;
+        Some(proposal)
+    }
+
     /// Evaluate a signal and generate a valid trade proposal if it passes all checks.
     pub async fn evaluate_and_propose(
         &self,
         context: &mut SymbolContext,
         input: EvaluationInput<'_>,
     ) -> Option<TradeProposal> {
+        if input.is_risk_exit {
+            return self.propose_risk_exit(context, input).await;
+        }
+
         // 1. Basic Signal Validation (Long-Only, Pending, Cooldown)
         if !self.trade_filter.validate_signal(
             input.signal,

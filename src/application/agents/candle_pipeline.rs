@@ -76,7 +76,7 @@ impl CandlePipeline {
         if let Some(stop_signal) = self.manage_trailing_stops(ctx, has_position) {
             // Trailing stop triggered - evaluate immediately
             return self
-                .evaluate_and_propose(ctx, stop_signal, &regime, has_position)
+                .evaluate_and_propose(ctx, stop_signal, &regime, has_position, true)
                 .await;
         }
 
@@ -84,7 +84,7 @@ impl CandlePipeline {
         let signal = self.generate_and_filter_signal(ctx, has_position)?;
 
         // Stage 6: Trade Evaluation
-        self.evaluate_and_propose(ctx, signal, &regime, has_position)
+        self.evaluate_and_propose(ctx, signal, &regime, has_position, false)
             .await
     }
 
@@ -292,6 +292,7 @@ impl CandlePipeline {
         signal: crate::application::strategies::Signal,
         regime: &MarketRegime,
         has_position: bool,
+        is_risk_exit: bool,
     ) -> Option<TradeProposal> {
         // Reuse build_proposal from SignalProcessor for proposal creation part
         // But TradeEvaluator handles logic?
@@ -310,7 +311,8 @@ impl CandlePipeline {
             regime,
             execution_service: &self.execution_service,
             has_position,
-            strategy_signal: Some(signal.clone()), // I'll add this field
+            strategy_signal: Some(signal.clone()),
+            is_risk_exit,
         };
 
         let proposal = self
@@ -506,5 +508,93 @@ mod tests {
         // Signal generation depends on many factors (strategy logic, filters, cost analysis, etc.)
         // This is an integration test, so we just verify it doesn't panic
         let _ = signal;
+    }
+
+    /// A stop hit on a quiet market: ATR is tiny, so the "expected profit" of the exit is
+    /// far below its commission. The exit must be proposed anyway.
+    async fn stop_hit_proposal(prepare: impl Fn(&mut SymbolContext)) -> Option<TradeProposal> {
+        use crate::application::risk_management::trailing_stops::StopState;
+        use crate::domain::trading::fee_model::TieredFeeModel;
+        use crate::domain::trading::portfolio::{Portfolio, Position};
+        use rust_decimal_macros::dec;
+
+        let mut portfolio = Portfolio::new();
+        portfolio.cash = dec!(1000);
+        portfolio.positions.insert(
+            "BTC/USD".to_string(),
+            Position {
+                symbol: "BTC/USD".to_string(),
+                quantity: dec!(0.5),
+                average_price: dec!(51000),
+            },
+        );
+        let snapshot = portfolio.clone();
+        let execution_service = Arc::new(MockExecutionService::new(Arc::new(
+            tokio::sync::RwLock::new(portfolio),
+        )));
+        let costs = CostEvaluator::new(
+            Arc::new(TieredFeeModel::new(dec!(0.0015), dec!(0.0025), dec!(0.001))),
+            dec!(5),
+        );
+        let sizing = Arc::new(
+            crate::application::risk_management::sizing_engine::SizingEngine::new(Arc::new(
+                crate::application::market_data::spread_cache::SpreadCache::new(),
+            )),
+        );
+        let evaluator = TradeEvaluator::new(
+            TradeFilter::new(costs),
+            crate::application::agents::signal_processor::SignalProcessor::new(sizing),
+        );
+        let pipeline = CandlePipeline::new(execution_service, None, evaluator, None);
+
+        let base_ts = 1_750_000_000_000_i64;
+        let quiet = |i: i64| Candle {
+            symbol: "BTC/USD".to_string(),
+            open: dec!(50000),
+            high: dec!(50001),
+            low: dec!(49999),
+            close: dec!(50000),
+            volume: dec!(10),
+            timestamp: base_ts + i * 60_000,
+        };
+        let mut context = create_test_context();
+        for i in 0..30 {
+            context.update(&quiet(i));
+        }
+        context.position_manager.trailing_stop = StopState::on_buy(dec!(51000), dec!(100), dec!(1));
+        prepare(&mut context);
+
+        let candle = quiet(30);
+        let mut ctx = PipelineContext {
+            symbol: "BTC/USD",
+            candle: &candle,
+            context: &mut context,
+            portfolio: Some(&snapshot),
+        };
+        pipeline.process(&mut ctx).await
+    }
+
+    #[tokio::test]
+    async fn stop_exit_is_not_blocked_by_the_profitability_filter() {
+        let proposal = stop_hit_proposal(|_| {}).await.expect("stop must sell");
+        assert_eq!(proposal.side, OrderSide::Sell);
+        assert_eq!(
+            proposal.order_type,
+            crate::domain::trading::types::OrderType::Market
+        );
+        assert_eq!(proposal.quantity, Decimal::new(5, 1));
+    }
+
+    #[tokio::test]
+    async fn stop_exit_is_not_blocked_by_cooldown_or_min_hold_time() {
+        let last_ms = 1_750_000_000_000_i64 + 29 * 60_000;
+        let proposal = stop_hit_proposal(|context| {
+            context.config.risk.order_cooldown_seconds = 3600;
+            context.position_manager.last_signal_time = last_ms;
+            context.min_hold_time_ms = 3_600_000;
+            context.last_entry_time = Some(last_ms);
+        })
+        .await;
+        assert!(proposal.is_some(), "stop must sell");
     }
 }
