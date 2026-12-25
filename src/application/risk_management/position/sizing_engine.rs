@@ -521,6 +521,11 @@ mod proptests {
         (min * 100..max * 100).prop_map(|cents| Decimal::new(cents, 2))
     }
 
+    /// Zero or a debt of up to 100,000 currency units, with 2 decimals.
+    fn no_money() -> impl Strategy<Value = Decimal> {
+        (0i64..=10_000_000).prop_map(|cents| Decimal::new(-cents, 2))
+    }
+
     /// Price from 0.01 to 1,000,000.
     fn price() -> impl Strategy<Value = Decimal> {
         (1i64..100_000_000).prop_map(|cents| Decimal::new(cents, 2))
@@ -602,7 +607,7 @@ mod proptests {
             price in price(),
             // 0 selects the static-quantity mode
             risk in prop_oneof![Just(Decimal::ZERO), fraction()],
-            cash in money(-100_000, 1),
+            cash in no_money(),
         ) {
             let cfg = config(risk, dec!(0.5), 5);
             let qty = engine().calculate_quantity(&cfg, equity, price, "X", None, None, None, Some(cash));
@@ -611,7 +616,7 @@ mod proptests {
 
         #[test]
         fn invalid_inputs_never_size_a_trade(
-            equity in money(-100_000, 1),
+            equity in no_money(),
             price in price(),
             risk in fraction(),
         ) {
