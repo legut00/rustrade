@@ -5,10 +5,16 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use rustrade::application::agents::analyst_config::AnalystConfig;
 use rustrade::application::benchmarking::engine::BenchmarkEngine;
+use rustrade::config::AssetClass;
 use rustrade::domain::config::StrategyConfig;
+use rustrade::domain::ports::MarketDataService;
 use rustrade::domain::risk::risk_config::RiskConfig;
 use rustrade::domain::trading::types::normalize_crypto_symbol;
 use rustrade::infrastructure::alpaca::AlpacaMarketDataService;
+use rustrade::infrastructure::persistence::market_history::{
+    self, MarketHistory, StoredMarketData,
+};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// One benchmark window: (label, start_dt, end_dt).
@@ -103,17 +109,39 @@ use std::str::FromStr;
 
 const OUTPUT_DIR: &str = "benchmark_results";
 
+/// Where historical prices come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum PriceSource {
+    /// Alpaca API, downloaded on every run.
+    Alpaca,
+    /// Binance candles stored by `market_data import`.
+    Binance,
+}
+
+impl std::fmt::Display for PriceSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Alpaca => "alpaca",
+            Self::Binance => "binance",
+        })
+    }
+}
+
 /// Registers a finished backtest and turns it into a report line.
 struct Recorder {
     registry: ExperimentRegistry,
     timeframe: String,
+    signal_source: PriceSource,
+    execution_source: PriceSource,
 }
 
 impl Recorder {
-    fn new(timeframe: &str) -> Self {
+    fn new(timeframe: &str, signal_source: PriceSource, execution_source: PriceSource) -> Self {
         Self {
             registry: ExperimentRegistry::new(OUTPUT_DIR),
             timeframe: timeframe.to_string(),
+            signal_source,
+            execution_source,
         }
     }
 
@@ -129,6 +157,8 @@ impl Recorder {
                 symbol: symbol.to_string(),
                 strategy: strategy.to_string(),
                 timeframe: self.timeframe.clone(),
+                signal_source: self.signal_source.to_string(),
+                execution_source: self.execution_source.to_string(),
                 start,
                 end,
             },
@@ -136,6 +166,12 @@ impl Recorder {
             result,
         )?;
         println!("🧪 Experiment {} (variant {})", record.id, record.variant);
+        if let Some(audit) = &record.source_audit {
+            println!(
+                "   Sources: {} candles checked, {} diverged, {} missing, {} buys discarded",
+                audit.checked, audit.diverged, audit.missing, audit.discarded_entries
+            );
+        }
         Ok(convert_backtest_result(result, symbol, strategy, window))
     }
 }
@@ -236,44 +272,63 @@ pub struct RunArgs {
     /// Timeframe for data fetching (e.g. 1Min, 15Min, 1Day)
     #[arg(long, default_value = "1Min")]
     pub timeframe: String,
+
+    /// Source of the candles that produce the signals.
+    #[arg(long, value_enum, default_value_t = PriceSource::Alpaca)]
+    pub signal_source: PriceSource,
+
+    /// Source of the prices at which orders fill. Default: the signal source.
+    #[arg(long, value_enum)]
+    pub execution_source: Option<PriceSource>,
+
+    /// File with the candles stored by `market_data import`.
+    #[arg(long, default_value = market_history::DEFAULT_PATH)]
+    pub history: PathBuf,
 }
 
-async fn create_benchmark_engine(asset_class_str: &str) -> anyhow::Result<BenchmarkEngine> {
-    use std::env;
-
-    // Load env
+fn load_env() {
     if dotenvy::from_filename(".env.benchmark").is_err() {
         dotenvy::dotenv().ok();
     }
+}
 
-    let api_key = env::var("ALPACA_API_KEY").context("ALPACA_API_KEY must be set")?;
-    let api_secret = env::var("ALPACA_SECRET_KEY").context("ALPACA_SECRET_KEY must be set")?;
-    let data_url =
-        env::var("ALPACA_DATA_URL").unwrap_or_else(|_| "https://data.alpaca.markets".to_string());
-    let api_base_url = env::var("ALPACA_BASE_URL")
-        .unwrap_or_else(|_| "https://paper-api.alpaca.markets".to_string());
-    let ws_url = env::var("ALPACA_WS_URL")
-        .unwrap_or_else(|_| "wss://stream.data.alpaca.markets/v2/iex".to_string());
+async fn open_market(
+    source: PriceSource,
+    asset_class: AssetClass,
+    history: &Path,
+) -> anyhow::Result<Arc<dyn MarketDataService>> {
+    Ok(match source {
+        PriceSource::Alpaca => Arc::new(AlpacaMarketDataService::for_research(asset_class)?),
+        PriceSource::Binance => {
+            anyhow::ensure!(
+                history.exists(),
+                "{} does not exist, run `market_data import` first",
+                history.display()
+            );
+            let store = Arc::new(MarketHistory::open(history).await?);
+            Arc::new(StoredMarketData::new(store, &source.to_string()))
+        }
+    })
+}
 
+async fn create_benchmark_engine(
+    asset_class_str: &str,
+    signal_source: PriceSource,
+    execution_source: PriceSource,
+    history: &Path,
+) -> anyhow::Result<BenchmarkEngine> {
+    load_env();
     let base_config =
         rustrade::config::Config::from_env().context("Failed to load config from env")?;
+    let asset_class = AssetClass::from_str(asset_class_str).unwrap_or(AssetClass::Stock);
 
-    let asset_class = rustrade::config::AssetClass::from_str(asset_class_str)
-        .unwrap_or(rustrade::config::AssetClass::Stock);
-
-    let market_service = Arc::new(
-        AlpacaMarketDataService::builder()
-            .api_key(api_key)
-            .api_secret(api_secret)
-            .data_base_url(data_url)
-            .api_base_url(api_base_url)
-            .ws_url(ws_url)
-            .min_volume_threshold(0.0)
-            .asset_class(asset_class)
-            .build(),
-    );
-
-    Ok(BenchmarkEngine::new(market_service, base_config))
+    let signals = open_market(signal_source, asset_class, history).await?;
+    let engine = BenchmarkEngine::new(signals, base_config);
+    if execution_source == signal_source {
+        return Ok(engine);
+    }
+    let execution = open_market(execution_source, asset_class, history).await?;
+    Ok(engine.with_execution_market(execution))
 }
 
 #[tokio::main]
@@ -311,12 +366,18 @@ async fn main() -> anyhow::Result<()> {
                 atr_multiplier,
                 take_profit_pct,
                 timeframe,
+                signal_source,
+                execution_source,
+                history,
             } = *args;
+            let execution_source = execution_source.unwrap_or(signal_source);
             unsafe {
                 std::env::set_var("ASSET_CLASS", &asset_class);
             }
 
-            let engine = create_benchmark_engine(&asset_class).await?;
+            let engine =
+                create_benchmark_engine(&asset_class, signal_source, execution_source, &history)
+                    .await?;
             for cost in [fee_pct, slippage_pct].into_iter().flatten() {
                 if !(Decimal::ZERO..Decimal::ONE).contains(&cost) {
                     anyhow::bail!("costs must be fractions between 0 and 1, got: {cost}");
@@ -326,7 +387,7 @@ async fn main() -> anyhow::Result<()> {
                 .base_config
                 .create_fee_model_with(fee_pct, slippage_pct);
             println!("Costs: {}", fee_model.description());
-            let recorder = Recorder::new(&timeframe);
+            let recorder = Recorder::new(&timeframe, signal_source, execution_source);
 
             let mut symbol_list: Vec<String> =
                 symbols.split(',').map(|s| s.trim().to_string()).collect();
@@ -673,8 +734,14 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Matrix { symbol: _ } => {
             println!("🔬 RUNNING EXPANDED MATRIX BENCHMARK");
-            let engine = create_benchmark_engine("stock").await?;
-            let recorder = Recorder::new("1Min");
+            let engine = create_benchmark_engine(
+                "stock",
+                PriceSource::Alpaca,
+                PriceSource::Alpaca,
+                Path::new(market_history::DEFAULT_PATH),
+            )
+            .await?;
+            let recorder = Recorder::new("1Min", PriceSource::Alpaca, PriceSource::Alpaca);
 
             // Define Symbols
             let symbols = vec!["TSLA", "NVDA", "AAPL", "AMD", "MSFT"];
@@ -751,8 +818,14 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Verify => {
             println!("✅ RUNNING VERIFICATION SUITE");
-            let engine = create_benchmark_engine("stock").await?;
-            let recorder = Recorder::new("1Min");
+            let engine = create_benchmark_engine(
+                "stock",
+                PriceSource::Alpaca,
+                PriceSource::Alpaca,
+                Path::new(market_history::DEFAULT_PATH),
+            )
+            .await?;
+            let recorder = Recorder::new("1Min", PriceSource::Alpaca, PriceSource::Alpaca);
             let start = Utc.with_ymd_and_hms(2024, 1, 1, 14, 30, 0).unwrap();
             let end = Utc.with_ymd_and_hms(2024, 6, 30, 21, 0, 0).unwrap();
             let symbol = "NVDA";

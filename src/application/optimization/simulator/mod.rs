@@ -4,17 +4,19 @@ pub mod result;
 
 use crate::application::agents::analyst_config::AnalystConfig;
 use crate::domain::ports::{ExecutionService, MarketDataService};
+use crate::domain::trading::types::Candle;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use std::sync::Arc;
 
 pub use helpers::InMemoryCandleRepository;
-pub use result::BacktestResult;
+pub use result::{BacktestResult, SourceAudit};
 
 pub struct Simulator {
     pub(crate) market_data: Arc<dyn MarketDataService>,
     pub(crate) execution_service: Arc<dyn ExecutionService>,
     pub(crate) config: AnalystConfig,
+    execution_market: Option<Arc<dyn MarketDataService>>,
 }
 
 impl Simulator {
@@ -27,7 +29,15 @@ impl Simulator {
             market_data,
             execution_service,
             config,
+            execution_market: None,
         }
+    }
+
+    /// Fill and value the orders with the prices of this market, and keep the first one for
+    /// the signals.
+    pub fn with_execution_market(mut self, market: Option<Arc<dyn MarketDataService>>) -> Self {
+        self.execution_market = market;
+        self
     }
 
     pub async fn run(
@@ -37,12 +47,8 @@ impl Simulator {
         end: DateTime<Utc>,
         timeframe: &str,
     ) -> Result<BacktestResult> {
-        let bars = self
-            .market_data
-            .get_historical_bars(symbol, start, end, timeframe)
+        self.run_multi_asset(&[symbol.to_string()], start, end, timeframe)
             .await
-            .context("Failed to fetch historical bars")?;
-        self.run_with_bars(symbol, &bars, start, end, None).await
     }
 
     pub async fn run_multi_asset(
@@ -56,37 +62,31 @@ impl Simulator {
             anyhow::bail!("Simulator: no symbols provided for run_multi_asset");
         }
 
-        // Fetch historical bars for all symbols
-        let mut futures = Vec::new();
-        for symbol in symbols {
-            let market = self.market_data.clone();
-            let symbol_clone = symbol.clone();
-            let tf = timeframe.to_string();
-            futures.push(tokio::spawn(async move {
-                market
-                    .get_historical_bars(&symbol_clone, start, end, &tf)
-                    .await
-            }));
-        }
-
-        let results = futures::future::join_all(futures).await;
-        let mut all_candles = Vec::new();
-        for (idx, res) in results.into_iter().enumerate() {
-            let symbol = &symbols[idx];
-            let bars = res
-                .context(format!("Failed to join thread for {}", symbol))?
-                .context(format!("Failed to fetch historical bars for {}", symbol))?;
-            all_candles.extend(bars);
-        }
-
-        if all_candles.is_empty() {
-            anyhow::bail!("Simulator: no bars fetched for any symbol");
-        }
-
-        // Sort chronologically by timestamp
-        all_candles.sort_by_key(|c| c.timestamp);
-
-        self.run_with_multi_bars(symbols, &all_candles, start, end, None)
+        let signals = fetch_bars(&self.market_data, symbols, start, end, timeframe).await?;
+        let execution = match &self.execution_market {
+            Some(market) => Some(fetch_bars(market, symbols, start, end, timeframe).await?),
+            None => None,
+        };
+        self.run_with_sources(symbols, &signals, execution.as_deref(), start, end, None)
             .await
     }
+}
+
+/// Bars of all the symbols, in chronological order.
+async fn fetch_bars(
+    market: &Arc<dyn MarketDataService>,
+    symbols: &[String],
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    timeframe: &str,
+) -> Result<Vec<Candle>> {
+    let requests = symbols.iter().map(|symbol| async move {
+        market
+            .get_historical_bars(symbol, start, end, timeframe)
+            .await
+            .with_context(|| format!("Failed to fetch historical bars for {symbol}"))
+    });
+    let mut bars = futures::future::try_join_all(requests).await?.concat();
+    bars.sort_by_key(|bar| bar.timestamp);
+    Ok(bars)
 }

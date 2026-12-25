@@ -86,6 +86,14 @@ fn bars() -> Vec<Candle> {
 }
 
 async fn run(risk_per_trade: Decimal) -> BacktestResult {
+    run_with_sources(risk_per_trade, bars(), None).await
+}
+
+async fn run_with_sources(
+    risk_per_trade: Decimal,
+    bars: Vec<Candle>,
+    execution: Option<Vec<Candle>>,
+) -> BacktestResult {
     let app_config = Config {
         asset_class: AssetClass::Crypto,
         ..Config::from_env().expect("default configuration")
@@ -103,10 +111,12 @@ async fn run(risk_per_trade: Decimal) -> BacktestResult {
     config.risk.risk_per_trade_percent = risk_per_trade;
     config.risk.max_position_size_pct = dec!(1);
 
-    let bars = bars();
     let start = DateTime::from_timestamp_millis(FIRST_BAR_MS).unwrap();
     let end = DateTime::from_timestamp_millis(bars.last().unwrap().timestamp).unwrap();
-    let engine = BenchmarkEngine::new(Arc::new(FixedBars(bars)), app_config);
+    let mut engine = BenchmarkEngine::new(Arc::new(FixedBars(bars)), app_config);
+    if let Some(execution) = execution {
+        engine = engine.with_execution_market(Arc::new(FixedBars(execution)));
+    }
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
         engine.run_single_with_config(SYMBOL, start, end, config, "15Min"),
@@ -190,4 +200,68 @@ async fn two_equal_runs_give_the_same_result() {
     };
     assert_eq!(fills(&a), fills(&b));
     assert_eq!(a.final_equity, b.final_equity);
+}
+
+/// Multiply every price of the bars by `factor`.
+fn scaled(factor: Decimal) -> Vec<Candle> {
+    bars()
+        .into_iter()
+        .map(|bar| Candle {
+            open: bar.open * factor,
+            high: bar.high * factor,
+            low: bar.low * factor,
+            close: bar.close * factor,
+            ..bar
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn decisions_do_not_depend_on_later_candles() {
+    let original = run(dec!(0.5)).await;
+    let first = original.trades.first().expect("the pattern opens a trade");
+
+    let mut changed = bars();
+    for bar in changed
+        .iter_mut()
+        .filter(|bar| bar.timestamp > first.timestamp)
+    {
+        bar.open *= dec!(3);
+        bar.high *= dec!(3);
+        bar.low *= dec!(3);
+        bar.close *= dec!(3);
+    }
+    let other = run_with_sources(dec!(0.5), changed, None).await;
+    let same = other.trades.first().expect("the pattern opens a trade");
+    assert_eq!(
+        (first.timestamp, first.price, first.quantity),
+        (same.timestamp, same.price, same.quantity)
+    );
+    assert_ne!(original.final_equity, other.final_equity);
+}
+
+#[tokio::test]
+async fn orders_fill_at_the_prices_of_the_execution_source() {
+    let factor = dec!(1.003);
+    let result = run_with_sources(dec!(0.5), bars(), Some(scaled(factor))).await;
+    let buy = result.trades.first().expect("the pattern opens a trade");
+    let signal_open = bars()
+        .iter()
+        .find(|bar| bar.timestamp == buy.timestamp)
+        .unwrap()
+        .open;
+    assert_eq!(buy.price, signal_open * factor * (dec!(1) + SLIPPAGE));
+    let audit = result.source_audit.expect("two sources were used");
+    // The last candle closes after the last open, so it is never traded.
+    assert_eq!(audit.checked, bars().len() - 1);
+    assert_eq!((audit.diverged, audit.missing), (0, 0));
+}
+
+#[tokio::test]
+async fn sources_that_disagree_open_no_position() {
+    let result = run_with_sources(dec!(0.5), bars(), Some(scaled(dec!(1.01)))).await;
+    assert!(result.trades.is_empty());
+    let audit = result.source_audit.expect("two sources were used");
+    assert_eq!(audit.diverged, audit.checked);
+    assert!(audit.discarded_entries > 0);
 }

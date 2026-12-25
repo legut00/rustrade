@@ -32,6 +32,7 @@ pub struct AnchoredWalkForwardResult {
 
 pub struct BenchmarkEngine {
     market_service: Arc<dyn MarketDataService>,
+    execution_market: Option<Arc<dyn MarketDataService>>,
     pub base_config: Config,
 }
 
@@ -44,8 +45,16 @@ impl BenchmarkEngine {
     pub fn new(market_service: Arc<dyn MarketDataService>, config: Config) -> Self {
         Self {
             market_service,
+            execution_market: None,
             base_config: config,
         }
+    }
+
+    /// Fill and value the orders with the prices of this market instead of the ones used
+    /// for the signals.
+    pub fn with_execution_market(mut self, market: Arc<dyn MarketDataService>) -> Self {
+        self.execution_market = Some(market);
+        self
     }
 
     /// Base configuration with the given strategy and, when present, risk score applied.
@@ -118,7 +127,8 @@ impl BenchmarkEngine {
         config: AnalystConfig,
         timeframe: &str,
     ) -> Vec<crate::application::optimization::parallel_benchmark::BatchBacktestResult> {
-        let runner = ParallelBenchmarkRunner::new(self.market_service.clone(), config);
+        let runner = ParallelBenchmarkRunner::new(self.market_service.clone(), config)
+            .with_execution_market(self.execution_market.clone());
         runner
             .run_parallel(symbols, start, end, timeframe.to_string())
             .await
@@ -278,7 +288,8 @@ impl BenchmarkEngine {
         timeframe: &str,
     ) -> anyhow::Result<BacktestResult> {
         let execution_service = self.simulated_execution(&config);
-        let simulator = Simulator::new(self.market_service.clone(), execution_service, config);
+        let simulator = Simulator::new(self.market_service.clone(), execution_service, config)
+            .with_execution_market(self.execution_market.clone());
 
         simulator.run(symbol, start, end, timeframe).await
     }
@@ -292,7 +303,8 @@ impl BenchmarkEngine {
         timeframe: &str,
     ) -> anyhow::Result<BacktestResult> {
         let execution_service = self.simulated_execution(&config);
-        let simulator = Simulator::new(self.market_service.clone(), execution_service, config);
+        let simulator = Simulator::new(self.market_service.clone(), execution_service, config)
+            .with_execution_market(self.execution_market.clone());
 
         simulator
             .run_multi_asset(symbols, start, end, timeframe)

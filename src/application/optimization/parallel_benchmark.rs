@@ -46,6 +46,7 @@ pub struct BatchBacktestResult {
 /// ```
 pub struct ParallelBenchmarkRunner {
     market_service: Arc<dyn MarketDataService>,
+    execution_market: Option<Arc<dyn MarketDataService>>,
     config: AnalystConfig,
 }
 
@@ -59,8 +60,15 @@ impl ParallelBenchmarkRunner {
     pub fn new(market_service: Arc<dyn MarketDataService>, config: AnalystConfig) -> Self {
         Self {
             market_service,
+            execution_market: None,
             config,
         }
+    }
+
+    /// Fill and value the orders with the prices of this market.
+    pub fn with_execution_market(mut self, market: Option<Arc<dyn MarketDataService>>) -> Self {
+        self.execution_market = market;
+        self
     }
 
     /// Run backtests for multiple symbols in parallel
@@ -94,15 +102,12 @@ impl ParallelBenchmarkRunner {
         symbols
             .into_par_iter()
             .map(|symbol| {
-                let market_service = self.market_service.clone();
-                let config = self.config.clone();
                 let symbol_clone = symbol.clone(); // Clone before moving into async
 
                 let tf = timeframe.clone();
                 // Block on the async task from within the Rayon thread pool
-                let result = handle.block_on(async move {
-                    Self::run_single(&market_service, &config, &symbol_clone, start, end, tf).await
-                });
+                let result = handle
+                    .block_on(async move { self.run_single(&symbol_clone, start, end, tf).await });
 
                 BatchBacktestResult {
                     symbol: symbol.clone(),
@@ -117,8 +122,7 @@ impl ParallelBenchmarkRunner {
     /// This is a helper method that creates isolated resources for each backtest run.
     /// Each run gets its own portfolio and execution service to ensure thread safety.
     async fn run_single(
-        market_service: &Arc<dyn MarketDataService>,
-        config: &AnalystConfig,
+        &self,
         symbol: &str,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
@@ -132,11 +136,16 @@ impl ParallelBenchmarkRunner {
         // Create isolated execution service
         let execution_service = Arc::new(MockExecutionService::with_costs(
             portfolio_lock,
-            config.fee_model.clone(),
+            self.config.fee_model.clone(),
         ));
 
         // Run the simulation
-        let simulator = Simulator::new(market_service.clone(), execution_service, config.clone());
+        let simulator = Simulator::new(
+            self.market_service.clone(),
+            execution_service,
+            self.config.clone(),
+        )
+        .with_execution_market(self.execution_market.clone());
 
         simulator.run(symbol, start, end, &timeframe).await
     }

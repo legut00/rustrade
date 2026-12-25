@@ -608,6 +608,7 @@ mod tests {
             max_drawdown_pct: dec!(0),
             daily_equity: vec![],
             periods_per_year: 252.0,
+            source_audit: None,
             alpha: 0.0,
             beta: 1.0,
             benchmark_correlation: 0.0,

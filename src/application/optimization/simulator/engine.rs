@@ -1,10 +1,12 @@
 use crate::application::agents::analyst::{Analyst, AnalystDependencies};
 use crate::application::optimization::simulator::helpers::{
-    candle_timeframe, compare_to_benchmark,
+    BacktestClock, PointInTimeMarketData, bar_duration_ms, candle_timeframe, compare_to_benchmark,
 };
 use crate::application::optimization::simulator::{
-    BacktestResult, InMemoryCandleRepository, Simulator,
+    BacktestResult, InMemoryCandleRepository, Simulator, SourceAudit,
 };
+use crate::domain::market::point_in_time::{PointInTimeSeries, Stamped};
+use crate::domain::market::source_divergence::SourceCheck;
 use crate::domain::performance::ledger::{EquityCurve, Fill, Ledger};
 use crate::domain::performance::stats::Stats;
 use crate::domain::ports::OrderUpdate;
@@ -15,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
@@ -34,12 +36,14 @@ struct SimulationOutcome {
     total_fees: Decimal,
     max_drawdown_pct: Decimal,
     daily_equity: Vec<(i64, Decimal)>,
+    source_audit: Option<SourceAudit>,
 }
 
 impl Simulator {
     async fn build_analyst(
         &self,
         bars: &[Candle],
+        clock: &BacktestClock,
         proposal_tx: mpsc::Sender<TradeProposal>,
     ) -> Result<Analyst> {
         use crate::application::monitoring::agent_status::AgentStatusRegistry;
@@ -71,8 +75,14 @@ impl Simulator {
             strategy,
             AnalystDependencies {
                 execution_service: self.execution_service.clone(),
-                market_service: self.market_data.clone(),
-                candle_repository: Some(Arc::new(InMemoryCandleRepository::new(bars.to_vec()))),
+                market_service: Arc::new(PointInTimeMarketData::new(
+                    self.market_data.clone(),
+                    clock.clone(),
+                )),
+                candle_repository: Some(Arc::new(InMemoryCandleRepository::new(
+                    bars.to_vec(),
+                    clock.clone(),
+                ))),
                 strategy_repository: None,
                 win_rate_provider: None,
                 ui_candle_tx: None,
@@ -88,17 +98,27 @@ impl Simulator {
         .with_candle_timeframe(timeframe))
     }
 
-    /// Run the bars one by one, in order:
+    /// Run the bars of the execution venue one by one, in order:
     ///
-    /// 1. orders decided on earlier bars fill at the open of this one;
-    /// 2. equity is marked at the close;
-    /// 3. the analyst sees the closed bar, and its proposals wait for the next bar of
-    ///    their symbol.
+    /// 1. at the open, the analyst receives every signal candle already known at that
+    ///    moment, and nothing later;
+    /// 2. its proposals, and the ones still waiting for a bar of their symbol, fill at
+    ///    that open;
+    /// 3. equity is marked at the close.
     ///
-    /// A proposal made on the last bar is never filled.
-    async fn run_simulation(&self, bars: &[Candle]) -> Result<SimulationOutcome> {
-        if bars.windows(2).any(|w| w[0].timestamp > w[1].timestamp) {
-            bail!("Simulator: bars are not in chronological order");
+    /// Without `execution`, orders fill on the signal bars. With it, an entry is discarded
+    /// when both sources disagree on the price of the candle that produced it. The last
+    /// signal candle is never traded.
+    async fn run_simulation(
+        &self,
+        signals: &[Candle],
+        execution: Option<&[Candle]>,
+    ) -> Result<SimulationOutcome> {
+        let bars = execution.unwrap_or(signals);
+        for feed in [signals, bars] {
+            if feed.windows(2).any(|w| w[0].timestamp > w[1].timestamp) {
+                bail!("Simulator: bars are not in chronological order");
+            }
         }
         let first = bars.first().context("Simulator: no bars to simulate")?;
         let portfolio = self.execution_service.get_portfolio().await?;
@@ -111,7 +131,29 @@ impl Simulator {
         }
 
         let (proposal_tx, mut proposal_rx) = mpsc::channel(100);
-        let mut analyst = self.build_analyst(bars, proposal_tx).await?;
+        let clock = BacktestClock::new(bar_duration_ms(
+            signals,
+            self.config.strategy.primary_timeframe,
+        ));
+        let mut analyst = self.build_analyst(signals, &clock, proposal_tx).await?;
+        let signals = PointInTimeSeries::new(
+            signals
+                .iter()
+                .map(|bar| Stamped {
+                    event_time: bar.timestamp,
+                    available_at: clock.available_at(bar),
+                    source: "signal".to_string(),
+                    value: bar.clone(),
+                })
+                .collect(),
+        )?;
+        let execution_closes: Option<HashMap<(&str, i64), Decimal>> = execution.map(|bars| {
+            bars.iter()
+                .map(|bar| ((bar.symbol.as_str(), bar.timestamp), bar.close))
+                .collect()
+        });
+        let mut source_audit = execution.map(|_| SourceAudit::default());
+        let mut last_seen = i64::MIN;
         let mut updates = self.execution_service.subscribe_order_updates().await?;
 
         let mut ledger = Ledger::new(initial_equity);
@@ -123,6 +165,42 @@ impl Simulator {
         let mut halted = false;
 
         for group in bars.chunk_by(|a, b| a.timestamp == b.timestamp) {
+            let now = group[0].timestamp;
+            let known = if halted {
+                &[]
+            } else {
+                signals.between(last_seen, now)
+            };
+            for signal in known {
+                let candle = &signal.value;
+                clock.advance_to(signal.available_at);
+                analyst.process_candle(candle.clone()).await;
+
+                let check = match &execution_closes {
+                    Some(closes) => SourceCheck::compare(
+                        candle.close,
+                        closes
+                            .get(&(candle.symbol.as_str(), candle.timestamp))
+                            .copied(),
+                    ),
+                    None => SourceCheck::Agree,
+                };
+                if let Some(audit) = &mut source_audit {
+                    audit.count(&check);
+                }
+                while let Ok(proposal) = proposal_rx.try_recv() {
+                    if proposal.side == OrderSide::Buy && !check.allows_entry() {
+                        warn!("Simulator: entry discarded, price sources disagree: {check:?}");
+                        if let Some(audit) = &mut source_audit {
+                            audit.discarded_entries += 1;
+                        }
+                        continue;
+                    }
+                    waiting.push(proposal);
+                }
+            }
+            last_seen = now;
+
             for bar in group {
                 let (due, later): (Vec<_>, Vec<_>) =
                     waiting.into_iter().partition(|p| p.symbol == bar.symbol);
@@ -141,7 +219,7 @@ impl Simulator {
             }
 
             final_equity = ledger.equity(&closes)?;
-            curve.record(group[0].timestamp, final_equity);
+            curve.record(now, final_equity);
             if halted {
                 continue;
             }
@@ -150,14 +228,6 @@ impl Simulator {
                 info!("Simulator: CIRCUIT BREAKER, {loss_pct:.2}% lost. Halting trading.");
                 halted = true;
                 waiting.clear();
-                continue;
-            }
-
-            for bar in group {
-                analyst.process_candle(bar.clone()).await;
-                while let Ok(proposal) = proposal_rx.try_recv() {
-                    waiting.push(proposal);
-                }
             }
         }
 
@@ -178,6 +248,7 @@ impl Simulator {
             closed_trades: ledger.into_closed_trades(),
             max_drawdown_pct: curve.max_drawdown_pct(),
             daily_equity: curve.into_daily(),
+            source_audit,
         })
     }
 
@@ -268,12 +339,28 @@ impl Simulator {
         end: DateTime<Utc>,
         spy_bars: Option<Vec<Candle>>,
     ) -> Result<BacktestResult> {
+        self.run_with_sources(symbols, bars, None, start, end, spy_bars)
+            .await
+    }
+
+    /// Like [`Self::run_with_multi_bars`], with the signals computed on `signals` and the
+    /// orders filled and valued on `execution`, when it is present.
+    pub async fn run_with_sources(
+        &self,
+        symbols: &[String],
+        signals: &[Candle],
+        execution: Option<&[Candle]>,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        spy_bars: Option<Vec<Candle>>,
+    ) -> Result<BacktestResult> {
         let reference = symbols.first().context("Simulator: no symbols provided")?;
-        if bars.is_empty() {
+        let bars = execution.unwrap_or(signals);
+        if bars.is_empty() || signals.is_empty() {
             bail!("Simulator: no bars provided for {}", symbols.join(", "));
         }
 
-        let outcome = self.run_simulation(bars).await?;
+        let outcome = self.run_simulation(signals, execution).await?;
 
         let benchmark_bars = match spy_bars {
             Some(bars) => bars,
@@ -303,6 +390,7 @@ impl Simulator {
             final_equity: outcome.final_equity,
             max_drawdown_pct: outcome.max_drawdown_pct,
             daily_equity: outcome.daily_equity,
+            source_audit: outcome.source_audit,
             periods_per_year: Stats::trading_days_per_year(reference),
             alpha,
             beta,

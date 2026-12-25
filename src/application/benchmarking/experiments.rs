@@ -2,7 +2,7 @@
 //! number of variants tried is known when judging the best one.
 
 use crate::application::agents::analyst_config::AnalystConfig;
-use crate::application::optimization::simulator::BacktestResult;
+use crate::application::optimization::simulator::{BacktestResult, SourceAudit};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -18,6 +18,10 @@ pub struct ExperimentSpec {
     pub symbol: String,
     pub strategy: String,
     pub timeframe: String,
+    /// Origin of the candles that produce the signals.
+    pub signal_source: String,
+    /// Origin of the prices at which orders fill and positions are valued.
+    pub execution_source: String,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
 }
@@ -46,6 +50,8 @@ pub struct ExperimentRecord {
     pub closed_trades: usize,
     pub fills: usize,
     pub total_fees: Decimal,
+    /// Agreement between both sources, when they differ.
+    pub source_audit: Option<SourceAudit>,
 }
 
 /// Appends records to `experiments.jsonl` and stores the fills, trades and daily equity of
@@ -86,6 +92,7 @@ impl ExperimentRegistry {
             closed_trades: result.closed_trades.len(),
             fills: result.trades.len(),
             total_fees: result.total_fees,
+            source_audit: result.source_audit.clone(),
         };
 
         let details_dir = self.dir.join("experiments");
@@ -173,6 +180,8 @@ mod tests {
             symbol: "BTC/USD".to_string(),
             strategy: "SMC Risk-8".to_string(),
             timeframe: "15Min".to_string(),
+            signal_source: "binance".to_string(),
+            execution_source: "alpaca".to_string(),
             start: DateTime::from_timestamp_millis(0).unwrap(),
             end: DateTime::from_timestamp_millis(86_400_000).unwrap(),
         }
@@ -197,6 +206,7 @@ mod tests {
             max_drawdown_pct: dec!(3),
             daily_equity: vec![(0, dec!(1000)), (86_400_000, dec!(990))],
             periods_per_year: 365.0,
+            source_audit: None,
             alpha: 0.0,
             beta: 0.0,
             benchmark_correlation: 0.0,
