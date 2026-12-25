@@ -608,7 +608,7 @@ impl Analyst {
                         &signal,
                         context,
                         price,
-                        timestamp.timestamp(),
+                        timestamp.timestamp_millis(),
                     )
                     .await;
 
@@ -631,7 +631,7 @@ impl Analyst {
                         context,
                         (pos.quantity, pos.average_price),
                         price,
-                        timestamp.timestamp(),
+                        timestamp.timestamp_millis(),
                     );
 
                     match action {

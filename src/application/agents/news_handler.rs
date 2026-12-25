@@ -79,7 +79,7 @@ impl NewsHandler {
                 signal.symbol.clone(),
                 signal_obj,
                 price,
-                timestamp * 1000,
+                timestamp,
             )
             .await
         {

@@ -344,7 +344,7 @@ impl GridSearchOptimizer {
             let split_idx = (bars.len() as f64 * train_ratio) as usize;
             let (train_bars, test_bars) = bars.split_at(split_idx);
             let train_end_ts = train_bars.last().map(|b| b.timestamp).unwrap_or(0);
-            let train_end = DateTime::from_timestamp(train_end_ts, 0).unwrap_or(Utc::now());
+            let train_end = DateTime::from_timestamp_millis(train_end_ts).unwrap_or(end);
             let test_start = train_end;
 
             let (spy_train, spy_test) = if spy_bars.len() >= bars.len() {

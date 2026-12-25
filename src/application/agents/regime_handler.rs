@@ -11,12 +11,15 @@ use crate::domain::risk::risk_appetite::RiskAppetite;
 use std::sync::Arc;
 use tracing::info;
 
+/// History used by the candle-based regime detection: 30 days, in milliseconds.
+const REGIME_LOOKBACK_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
 /// Detects market regime for a symbol using historical candle data.
 ///
 /// # Arguments
 /// * `repo` - Optional candle repository for fetching historical data
 /// * `symbol` - The trading symbol
-/// * `candle_timestamp` - Current candle timestamp
+/// * `candle_timestamp` - Current candle timestamp in milliseconds
 /// * `context` - Symbol context with regime detector
 ///
 /// # Returns
@@ -48,7 +51,7 @@ pub async fn detect_market_regime(
     // Necessary during warmup or if advanced features are not yet ready (need ~50 bars)
     if let Some(repo) = repo {
         let end_ts = candle_timestamp;
-        let start_ts = end_ts - (30 * 24 * 60 * 60); // 30 days lookback
+        let start_ts = end_ts - REGIME_LOOKBACK_MS;
 
         if let Ok(candles) = repo.get_range(symbol, start_ts, end_ts).await {
             return context
@@ -342,5 +345,49 @@ mod tests {
         apply_dynamic_risk_scaling(&mut context, &volatile, "TEST");
 
         assert_eq!(context.risk_restore_bars_remaining, Some(5));
+    }
+
+    struct RangeRecorder(std::sync::Mutex<Option<(i64, i64)>>);
+
+    #[async_trait::async_trait]
+    impl CandleRepository for RangeRecorder {
+        async fn save(
+            &self,
+            _candle: &crate::domain::trading::types::Candle,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn get_range(
+            &self,
+            _symbol: &str,
+            start_ts: i64,
+            end_ts: i64,
+        ) -> anyhow::Result<Vec<crate::domain::trading::types::Candle>> {
+            *self.0.lock().unwrap() = Some((start_ts, end_ts));
+            Ok(vec![])
+        }
+        async fn get_latest_timestamp(&self, _symbol: &str) -> anyhow::Result<Option<i64>> {
+            Ok(None)
+        }
+        async fn count_candles(&self, _: &str, _: i64, _: i64) -> anyhow::Result<usize> {
+            Ok(0)
+        }
+        async fn prune(&self, _days: i64) -> anyhow::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn regime_lookback_is_thirty_days_in_milliseconds() {
+        let recorder = Arc::new(RangeRecorder(std::sync::Mutex::new(None)));
+        let repo: Option<Arc<dyn CandleRepository>> = Some(recorder.clone());
+        let context = create_test_context_with_score(None);
+        let now_ms = 1_750_000_000_000_i64;
+
+        detect_market_regime(&repo, "BTC/USD", now_ms, &context).await;
+
+        let (start, end) = recorder.0.lock().unwrap().unwrap();
+        assert_eq!(end, now_ms);
+        assert_eq!(end - start, chrono::Duration::days(30).num_milliseconds());
     }
 }

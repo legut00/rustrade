@@ -1176,6 +1176,11 @@ async fn test_news_intelligence_filters() {
         .try_recv()
         .expect("Should have generated proposal for Bullish+Technical OK");
     assert_eq!(proposal.side, OrderSide::Buy);
+    let age_ms = chrono::Utc::now().timestamp_millis() - proposal.timestamp;
+    assert!(
+        (0..60_000).contains(&age_ms),
+        "news proposals carry millisecond timestamps"
+    );
 
     {
         let context = analyst.get_context_mut("BTC/USD").unwrap();

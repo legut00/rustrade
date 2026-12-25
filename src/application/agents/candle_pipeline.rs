@@ -216,7 +216,7 @@ impl CandlePipeline {
                 ctx.context,
                 ctx.symbol,
                 ctx.candle.close,
-                ctx.candle.timestamp * 1000,
+                ctx.candle.timestamp,
                 ctx.portfolio.map(|p| &p.positions),
                 ctx.context.last_entry_time,
                 ctx.context.min_hold_time_ms,
@@ -262,7 +262,7 @@ impl CandlePipeline {
             ctx.context,
             ctx.symbol,
             ctx.candle.close,
-            ctx.candle.timestamp * 1000,
+            ctx.candle.timestamp,
             has_position,
             position,
         );

@@ -89,16 +89,9 @@ impl SnnSurrogateStrategy {
 
         let c1 = ctx.candles.back()?;
         let c2 = &ctx.candles[ctx.candles.len() - 2];
-        let interval_mins = (c1.timestamp - c2.timestamp).abs() / 60;
-
-        // Ensure we are aligned to a 15-minute mark
-        let dt = chrono::DateTime::from_timestamp(c1.timestamp, 0)?;
-        if !dt.minute().is_multiple_of(15) {
-            return None;
-        }
+        let candles_per_bar = candles_per_15m_bar(c2.timestamp, c1.timestamp)?;
 
         let bars_needed = self.window_size + 1;
-        let candles_per_bar = if interval_mins >= 15 { 1 } else { 15 };
         let total_raw_needed = bars_needed * candles_per_bar;
 
         if ctx.candles.len() < total_raw_needed {
@@ -331,5 +324,30 @@ impl TradingStrategy for SnnSurrogateStrategy {
 
     fn name(&self) -> &str {
         "SnnSurrogate"
+    }
+}
+
+/// Number of raw candles that form one 15-minute bar, or `None` when the latest candle is
+/// not aligned to a 15-minute mark. Timestamps are in milliseconds.
+fn candles_per_15m_bar(previous_ts: i64, latest_ts: i64) -> Option<usize> {
+    let interval_mins = (latest_ts - previous_ts).abs() / 60_000;
+    let latest = chrono::DateTime::from_timestamp_millis(latest_ts)?;
+    if !latest.minute().is_multiple_of(15) {
+        return None;
+    }
+    Some(if interval_mins >= 15 { 1 } else { 15 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candle_interval_and_alignment_use_millisecond_timestamps() {
+        // 2025-06-15 15:15:00 UTC
+        let aligned = 1_750_000_500_000_i64;
+        assert_eq!(candles_per_15m_bar(aligned - 60_000, aligned), Some(15));
+        assert_eq!(candles_per_15m_bar(aligned - 900_000, aligned), Some(1));
+        assert_eq!(candles_per_15m_bar(aligned, aligned + 60_000), None);
     }
 }
