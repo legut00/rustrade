@@ -4,6 +4,7 @@ use crate::config::StrategyMode;
 use crate::domain::config::StrategyConfig;
 use crate::domain::ports::{ExecutionService, MarketDataService};
 use crate::domain::risk::risk_config::RiskConfig;
+use crate::domain::trading::fee_model::FeeModel;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use futures_util::stream::{self, StreamExt};
@@ -20,6 +21,7 @@ pub struct GridSearchOptimizer {
     pub(crate) parameter_grid: ParameterGrid,
     pub(crate) strategy_mode: StrategyMode,
     pub(crate) min_profit_ratio: Decimal,
+    pub(crate) fee_model: Option<Arc<dyn FeeModel>>,
 }
 
 impl GridSearchOptimizer {
@@ -36,7 +38,15 @@ impl GridSearchOptimizer {
             parameter_grid,
             strategy_mode,
             min_profit_ratio,
+            fee_model: None,
         }
+    }
+
+    /// Costs assumed by every evaluated configuration. They must be the ones charged by the
+    /// execution services the factory creates.
+    pub fn with_fee_model(mut self, fee_model: Arc<dyn FeeModel>) -> Self {
+        self.fee_model = Some(fee_model);
+        self
     }
 
     /// Generate all parameter combinations from the grid
@@ -297,7 +307,12 @@ impl GridSearchOptimizer {
             .await
             .unwrap_or_default();
 
-        let configs = self.generate_combinations();
+        let mut configs = self.generate_combinations();
+        if let Some(fee_model) = &self.fee_model {
+            for config in &mut configs {
+                config.fee_model = fee_model.clone();
+            }
+        }
 
         if train_ratio >= 1.0 {
             let prefetched = Arc::new(SinglePeriodBars {

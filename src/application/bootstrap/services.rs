@@ -67,6 +67,8 @@ impl ServicesBootstrap {
 
         let adaptive_optimization_service = if config.platform.adaptive_optimization_enabled {
             let initial_cash = rust_decimal::Decimal::ZERO; // Start empty, require explicit funding
+            let fee_model = config.create_fee_model();
+            let factory_fee_model = fee_model.clone();
             let execution_factory: Arc<dyn Fn() -> Arc<dyn ExecutionService> + Send + Sync> =
                 Arc::new(move || {
                     let portfolio = Arc::new(RwLock::new({
@@ -74,16 +76,21 @@ impl ServicesBootstrap {
                         p.cash = initial_cash;
                         p
                     }));
-                    Arc::new(MockExecutionService::new(portfolio))
+                    Arc::new(MockExecutionService::with_costs(
+                        portfolio,
+                        factory_fee_model.clone(),
+                    ))
                 });
 
-            let optimizer = Arc::new(GridSearchOptimizer::new(
+            let optimizer = GridSearchOptimizer::new(
                 market_service.clone(),
                 execution_factory,
                 ParameterGrid::default(), // Load from file in real world
                 config.strategy.strategy_mode,
                 config.platform.min_profit_ratio, // Use config value
-            ));
+            )
+            .with_fee_model(fee_model);
+            let optimizer = Arc::new(optimizer);
 
             Some(Arc::new(AdaptiveOptimizationService::new(
                 optimizer,

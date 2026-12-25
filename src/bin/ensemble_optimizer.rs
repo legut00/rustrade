@@ -4,13 +4,12 @@ use clap::Parser;
 use rust_decimal_macros::dec;
 use rustrade::application::agents::analyst_config::AnalystConfig;
 use rustrade::application::optimization::simulator::Simulator;
-use rustrade::config::StrategyMode;
+use rustrade::config::{AssetClass, Config, StrategyMode};
 use rustrade::domain::config::StrategyConfig;
 use rustrade::domain::performance::metrics::PerformanceMetrics;
 use rustrade::domain::ports::MarketDataService;
 use rustrade::domain::risk::risk_appetite::RiskAppetite;
 use rustrade::domain::risk::risk_config::RiskConfig;
-use rustrade::domain::trading::fee_model::ConstantFeeModel;
 use rustrade::domain::trading::portfolio::Portfolio;
 use rustrade::infrastructure::alpaca::AlpacaMarketDataService;
 use rustrade::infrastructure::mock::MockExecutionService;
@@ -234,8 +233,19 @@ async fn run_simulation(
     portfolio.cash = dec!(100000);
     let portfolio_lock = Arc::new(RwLock::new(portfolio));
 
-    let fee_model = Arc::new(ConstantFeeModel::new(dec!(0.001), dec!(0.001)));
-    let execution_service = Arc::new(MockExecutionService::with_costs(portfolio_lock, fee_model));
+    let fee_model = Config {
+        asset_class: if symbol.contains('/') {
+            AssetClass::Crypto
+        } else {
+            AssetClass::Stock
+        },
+        ..Config::from_env()?
+    }
+    .create_fee_model();
+    let execution_service = Arc::new(MockExecutionService::with_costs(
+        portfolio_lock,
+        fee_model.clone(),
+    ));
 
     // Config
     let mut config = AnalystConfig {
@@ -248,7 +258,7 @@ async fn run_simulation(
             risk_per_trade_percent: dec!(0.02),
             ..Default::default()
         },
-        ..Default::default()
+        fee_model,
     };
     // Ensure risk appetite is reasonable
     let appetite = RiskAppetite::new(5).unwrap();

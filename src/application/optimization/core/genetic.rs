@@ -1,5 +1,6 @@
 use crate::config::StrategyMode;
 use crate::domain::ports::{ExecutionService, MarketDataService};
+use crate::domain::trading::fee_model::FeeModel;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use futures_util::stream::{self, StreamExt};
@@ -24,6 +25,7 @@ pub struct GeneticOptimizer {
     pub(crate) population_size: usize,
     pub(crate) generations: usize,
     pub(crate) mutation_rate: f64,
+    pub(crate) fee_model: Option<Arc<dyn FeeModel>>,
 }
 
 impl GeneticOptimizer {
@@ -48,7 +50,15 @@ impl GeneticOptimizer {
             population_size,
             generations,
             mutation_rate,
+            fee_model: None,
         }
+    }
+
+    /// Costs assumed by every evaluated configuration. They must be the ones charged by the
+    /// execution services the factory creates.
+    pub fn with_fee_model(mut self, fee_model: Arc<dyn FeeModel>) -> Self {
+        self.fee_model = Some(fee_model);
+        self
     }
 
     pub async fn run_optimization(
@@ -56,11 +66,11 @@ impl GeneticOptimizer {
         symbol: &str,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-        _timeframe: &str,
+        timeframe: &str,
     ) -> Result<Vec<OptimizationResult>> {
         let bars = self
             .market_data
-            .get_historical_bars(symbol, start, end, "1Min")
+            .get_historical_bars(symbol, start, end, timeframe)
             .await?;
         if bars.is_empty() {
             return Err(anyhow::anyhow!("No candles found for {}", symbol));
@@ -97,12 +107,15 @@ impl GeneticOptimizer {
                 .map(|genome| {
                     let market_data = self.market_data.clone();
                     let exec_factory = self.execution_service_factory.clone();
-                    let config = decode_genome(
+                    let mut config = decode_genome(
                         &genome,
                         &self.bounds,
                         self.strategy_mode,
                         self.min_profit_ratio,
                     );
+                    if let Some(fee_model) = &self.fee_model {
+                        config.fee_model = fee_model.clone();
+                    }
                     let symbol = symbol.to_string();
                     let prefetched = prefetched.clone();
                     async move {

@@ -173,9 +173,14 @@ pub struct RunArgs {
     #[arg(long)]
     pub snn_encoder_threshold: Option<f64>,
 
-    /// Fee percentage (e.g. 0.003 for 0.3%)
+    /// Commission as a fraction of the traded value (e.g. 0.0025 for 0.25%). Applies to the
+    /// trade filters, the simulator and the execution. Default: the asset class costs.
     #[arg(long)]
-    pub fee_pct: Option<f64>,
+    pub fee_pct: Option<Decimal>,
+
+    /// Slippage as a fraction of the price (e.g. 0.001 for 0.1%). Default: SLIPPAGE_PCT.
+    #[arg(long)]
+    pub slippage_pct: Option<Decimal>,
 
     /// ATR Multiplier override
     #[arg(long)]
@@ -259,6 +264,7 @@ async fn main() -> anyhow::Result<()> {
                 snn_threshold,
                 snn_encoder_threshold,
                 fee_pct,
+                slippage_pct,
                 atr_multiplier,
                 take_profit_pct,
                 timeframe,
@@ -268,6 +274,15 @@ async fn main() -> anyhow::Result<()> {
             }
 
             let engine = create_benchmark_engine(&asset_class).await?;
+            for cost in [fee_pct, slippage_pct].into_iter().flatten() {
+                if !(Decimal::ZERO..Decimal::ONE).contains(&cost) {
+                    anyhow::bail!("costs must be fractions between 0 and 1, got: {cost}");
+                }
+            }
+            let fee_model = engine
+                .base_config
+                .create_fee_model_with(fee_pct, slippage_pct);
+            println!("Costs: {}", fee_model.description());
 
             let mut symbol_list: Vec<String> =
                 symbols.split(',').map(|s| s.trim().to_string()).collect();
@@ -348,7 +363,8 @@ async fn main() -> anyhow::Result<()> {
                                     "No optimal params for risk {} in ~/.rustrade. Run: cargo run --bin optimize -- run --risk-score {}",
                                     score, score
                                 ))?;
-                            let config = optimal_params_to_analyst_config(&params, *score)?;
+                            let mut config = optimal_params_to_analyst_config(&params, *score)?;
+                            config.fee_model = fee_model.clone();
                             let strategy_label = format!("Optimal Risk-{}", score);
                             println!("\n📅 Period: {} Risk-{}", period_label, score);
                             for sym in &symbol_list {
@@ -457,7 +473,7 @@ async fn main() -> anyhow::Result<()> {
 
                     for (period_label, start_p, end_p) in &period_list {
                         for risk_opt in &risks_to_run {
-                            let (config, strategy_label) = match risk_opt {
+                            let (mut config, strategy_label) = match risk_opt {
                                 None => (
                                     global_best.params.clone(),
                                     format!("{:?}", global_best.params.strategy.strategy_mode),
@@ -473,6 +489,8 @@ async fn main() -> anyhow::Result<()> {
                                     )
                                 }
                             };
+                            // Fee models are not stored in the params file.
+                            config.fee_model = fee_model.clone();
                             let risk_suffix =
                                 risk_opt.map(|s| format!(" Risk-{}", s)).unwrap_or_default();
                             println!("\n📅 Period: {}{}", period_label, risk_suffix);
@@ -562,14 +580,7 @@ async fn main() -> anyhow::Result<()> {
                             config.strategy.take_profit_pct =
                                 Decimal::from_f64(tp).context("invalid take_profit_pct float")?;
                         }
-                        if let Some(pct) = fee_pct {
-                            use rustrade::domain::trading::fee_model::ConstantFeeModel;
-                            use std::sync::Arc;
-                            let fee_dec =
-                                Decimal::from_f64(pct).context("invalid fee_pct float")?;
-                            config.fee_model =
-                                Arc::new(ConstantFeeModel::new(fee_dec, Decimal::ZERO));
-                        }
+                        config.fee_model = fee_model.clone();
 
                         for sym in &symbol_list {
                             match engine

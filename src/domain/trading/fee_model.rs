@@ -59,9 +59,9 @@ impl FeeModel for ConstantFeeModel {
 
     fn description(&self) -> String {
         format!(
-            "Constant Fee Model (Com: {}, Slip: {:.2}%)",
+            "Constant Fee Model (Com: {} per share, Slip: {}%)",
             self.commission_per_share,
-            self.slippage_pct * Decimal::from(100)
+            (self.slippage_pct * Decimal::from(100)).normalize()
         )
     }
 }
@@ -99,9 +99,9 @@ impl FeeModel for TieredFeeModel {
 
     fn description(&self) -> String {
         format!(
-            "Tiered Fee Model (Taker: {:.2}%, Slip: {:.2}%)",
-            self.taker_fee_pct * Decimal::from(100),
-            self.slippage_pct * Decimal::from(100)
+            "Tiered Fee Model (Taker: {}%, Slip: {}%)",
+            (self.taker_fee_pct * Decimal::from(100)).normalize(),
+            (self.slippage_pct * Decimal::from(100)).normalize()
         )
     }
 }

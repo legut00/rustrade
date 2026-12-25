@@ -8,13 +8,11 @@ use crate::application::optimization::optimizer::{
 };
 use crate::config::{Config, StrategyMode};
 use crate::domain::ports::ExecutionService;
-use crate::domain::trading::fee_model::ConstantFeeModel;
 use crate::domain::trading::portfolio::Portfolio;
 use crate::infrastructure::mock::MockExecutionService;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
-use std::env;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::info;
@@ -96,7 +94,8 @@ impl OptimizeEngine {
             generations,
             mutation_rate,
             risk_score,
-        );
+        )
+        .with_fee_model(self.base_config.create_fee_model());
 
         optimizer
             .run_optimization(symbol, start, end, timeframe)
@@ -152,26 +151,16 @@ impl OptimizeEngine {
 
     /// Creates a new execution service factory for each optimization run.
     fn create_execution_factory(&self) -> Arc<dyn Fn() -> Arc<dyn ExecutionService> + Send + Sync> {
+        let fee_model = self.base_config.create_fee_model();
         Arc::new(move || {
             let mut portfolio = Portfolio::new();
             portfolio.cash = Decimal::new(100000, 0);
             let portfolio_lock = Arc::new(RwLock::new(portfolio));
 
-            let slippage_pct = env::var("SLIPPAGE_PCT")
-                .unwrap_or_else(|_| "0.001".to_string())
-                .parse::<f64>()
-                .unwrap_or(0.001);
-            let commission_per_share = env::var("COMMISSION_PER_SHARE")
-                .unwrap_or_else(|_| "0.001".to_string())
-                .parse::<f64>()
-                .unwrap_or(0.001);
-
-            let slippage = Decimal::from_f64_retain(slippage_pct).unwrap_or(Decimal::ZERO);
-            let commission =
-                Decimal::from_f64_retain(commission_per_share).unwrap_or(Decimal::ZERO);
-            let fee_model = Arc::new(ConstantFeeModel::new(commission, slippage));
-
-            Arc::new(MockExecutionService::with_costs(portfolio_lock, fee_model))
+            Arc::new(MockExecutionService::with_costs(
+                portfolio_lock,
+                fee_model.clone(),
+            ))
         })
     }
 }

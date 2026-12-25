@@ -1,7 +1,6 @@
 use crate::application::agents::analyst_config::AnalystConfig;
 use crate::application::optimization::simulator::{BacktestResult, Simulator};
 use crate::domain::ports::MarketDataService;
-use crate::domain::trading::fee_model::ConstantFeeModel;
 use crate::domain::trading::portfolio::Portfolio;
 use crate::infrastructure::mock::MockExecutionService;
 use anyhow::Result;
@@ -127,26 +126,14 @@ impl ParallelBenchmarkRunner {
     ) -> Result<BacktestResult> {
         // Create a fresh portfolio for this backtest
         let mut portfolio = Portfolio::new();
-        portfolio.cash = Decimal::ZERO; // Explicitly zero. Capital must be injected via events or config.
+        portfolio.cash = Decimal::new(100_000, 0); // Same capital as a single benchmark run
         let portfolio_lock = Arc::new(RwLock::new(portfolio));
 
-        // Get transaction costs from environment or use defaults
-        let slippage_pct = std::env::var("SLIPPAGE_PCT")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.001);
-        let commission_per_share = std::env::var("COMMISSION_PER_SHARE")
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(0.001);
-
-        let slippage = Decimal::try_from(slippage_pct).unwrap_or(Decimal::ZERO);
-        let commission = Decimal::try_from(commission_per_share).unwrap_or(Decimal::ZERO);
-        let fee_model = Arc::new(ConstantFeeModel::new(commission, slippage));
-
         // Create isolated execution service
-        let execution_service =
-            Arc::new(MockExecutionService::with_costs(portfolio_lock, fee_model));
+        let execution_service = Arc::new(MockExecutionService::with_costs(
+            portfolio_lock,
+            config.fee_model.clone(),
+        ));
 
         // Run the simulation
         let simulator = Simulator::new(market_service.clone(), execution_service, config.clone());

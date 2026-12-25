@@ -142,18 +142,32 @@ impl Config {
     pub fn create_fee_model(
         &self,
     ) -> std::sync::Arc<dyn crate::domain::trading::fee_model::FeeModel> {
+        self.create_fee_model_with(None, None)
+    }
+
+    /// Fee model of the configured asset class with optional overrides, as fractions of the
+    /// traded value (0.0025 is 0.25%). A fee override replaces the per-share commission too.
+    pub fn create_fee_model_with(
+        &self,
+        fee_pct: Option<rust_decimal::Decimal>,
+        slippage_pct: Option<rust_decimal::Decimal>,
+    ) -> std::sync::Arc<dyn crate::domain::trading::fee_model::FeeModel> {
         use crate::domain::trading::fee_model::{ConstantFeeModel, TieredFeeModel};
 
+        let slippage_pct = slippage_pct.unwrap_or(self.platform.slippage_pct);
+        if let Some(fee_pct) = fee_pct {
+            return std::sync::Arc::new(TieredFeeModel::new(fee_pct, fee_pct, slippage_pct));
+        }
         match self.asset_class {
             AssetClass::Stock => std::sync::Arc::new(ConstantFeeModel::new(
                 self.platform.commission_per_share,
-                self.platform.slippage_pct,
+                slippage_pct,
             )),
             // Alpaca crypto: maker 0.15%, taker 0.25% (fallback — real fees fetched via API)
             AssetClass::Crypto => std::sync::Arc::new(TieredFeeModel::new(
                 rust_decimal_macros::dec!(0.0015),
                 rust_decimal_macros::dec!(0.0025),
-                self.platform.slippage_pct,
+                slippage_pct,
             )),
         }
     }
@@ -278,6 +292,23 @@ mod tests {
         let config = Config::from_env().expect("Should parse with defaults");
         assert_eq!(config.risk.max_positions, 5);
         assert_eq!(config.strategy.fast_sma_period, 20); // Aligned with domain default
+    }
+
+    #[test]
+    fn cost_overrides_apply_to_every_asset_class() {
+        use crate::domain::trading::types::OrderSide;
+        use rust_decimal_macros::dec;
+        for asset_class in [AssetClass::Stock, AssetClass::Crypto] {
+            let config = Config {
+                asset_class,
+                ..Config::from_env().expect("Should parse with defaults")
+            };
+            let cost = config
+                .create_fee_model_with(Some(dec!(0.004)), Some(dec!(0.002)))
+                .calculate_cost(dec!(2), dec!(50_000), OrderSide::Buy);
+            assert_eq!(cost.fee, dec!(400));
+            assert_eq!(cost.slippage_cost, dec!(200));
+        }
     }
 
     #[test]

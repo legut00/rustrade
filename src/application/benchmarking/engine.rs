@@ -2,9 +2,8 @@ use crate::application::agents::analyst_config::AnalystConfig;
 use crate::application::optimization::parallel_benchmark::ParallelBenchmarkRunner;
 use crate::application::optimization::simulator::{BacktestResult, Simulator};
 use crate::config::{Config, StrategyMode};
-use crate::domain::ports::MarketDataService;
+use crate::domain::ports::{ExecutionService, MarketDataService};
 use crate::domain::risk::risk_appetite::RiskAppetite;
-use crate::domain::trading::fee_model::ConstantFeeModel;
 use crate::domain::trading::portfolio::Portfolio;
 use crate::infrastructure::mock::MockExecutionService;
 use chrono::{DateTime, Duration, Utc};
@@ -257,25 +256,17 @@ impl BenchmarkEngine {
         })
     }
 
-    async fn execute_simulation(
-        &self,
-        symbol: &str,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-        config: AnalystConfig,
-        timeframe: &str,
-    ) -> anyhow::Result<BacktestResult> {
+    /// Execution service with 100,000 in cash that charges the costs of the configuration
+    /// under test, the same ones its trade filters use.
+    fn simulated_execution(&self, config: &AnalystConfig) -> Arc<dyn ExecutionService> {
         let mut portfolio = Portfolio::new();
         portfolio.cash = Decimal::new(100000, 0);
         let portfolio_lock = Arc::new(RwLock::new(portfolio));
 
-        // Use standard benchmark costs
-        let slippage = Decimal::from_f64_retain(0.001).expect("0.001 is a valid f64 for Decimal");
-        let commission = Decimal::from_f64_retain(0.001).expect("0.001 is a valid f64 for Decimal");
-        let fee_model = Arc::new(ConstantFeeModel::new(commission, slippage));
+        let fee_model = config.fee_model.clone();
 
         // Check for simulation mode (Step 2: High-Fidelity Simulation)
-        let execution_service = if self.base_config.simulation.enabled {
+        if self.base_config.simulation.enabled {
             use crate::infrastructure::simulation::latency_model::NetworkLatency;
             use crate::infrastructure::simulation::slippage_model::VolatilitySlippage;
 
@@ -298,8 +289,18 @@ impl BenchmarkEngine {
                 portfolio_lock.clone(),
                 fee_model,
             ))
-        };
+        }
+    }
 
+    async fn execute_simulation(
+        &self,
+        symbol: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        config: AnalystConfig,
+        timeframe: &str,
+    ) -> anyhow::Result<BacktestResult> {
+        let execution_service = self.simulated_execution(&config);
         let simulator = Simulator::new(self.market_service.clone(), execution_service, config);
 
         simulator.run(symbol, start, end, timeframe).await
@@ -313,41 +314,7 @@ impl BenchmarkEngine {
         config: AnalystConfig,
         timeframe: &str,
     ) -> anyhow::Result<BacktestResult> {
-        let mut portfolio = Portfolio::new();
-        portfolio.cash = Decimal::new(100000, 0);
-        let portfolio_lock = Arc::new(RwLock::new(portfolio));
-
-        // Use standard benchmark costs
-        let slippage = Decimal::from_f64_retain(0.001).expect("0.001 is a valid f64 for Decimal");
-        let commission = Decimal::from_f64_retain(0.001).expect("0.001 is a valid f64 for Decimal");
-        let fee_model = Arc::new(ConstantFeeModel::new(commission, slippage));
-
-        // Check for simulation mode (Step 2: High-Fidelity Simulation)
-        let execution_service = if self.base_config.simulation.enabled {
-            use crate::infrastructure::simulation::latency_model::NetworkLatency;
-            use crate::infrastructure::simulation::slippage_model::VolatilitySlippage;
-
-            let latency_model = Arc::new(NetworkLatency::new(
-                self.base_config.simulation.latency_base_ms,
-                self.base_config.simulation.latency_jitter_ms,
-            ));
-            let slippage_model = Arc::new(VolatilitySlippage::new(
-                self.base_config.simulation.slippage_volatility,
-            ));
-
-            Arc::new(MockExecutionService::with_simulation_models(
-                portfolio_lock.clone(),
-                fee_model,
-                latency_model,
-                slippage_model,
-            ))
-        } else {
-            Arc::new(MockExecutionService::with_costs(
-                portfolio_lock.clone(),
-                fee_model,
-            ))
-        };
-
+        let execution_service = self.simulated_execution(&config);
         let simulator = Simulator::new(self.market_service.clone(), execution_service, config);
 
         simulator
