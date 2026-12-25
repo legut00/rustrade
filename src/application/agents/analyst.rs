@@ -309,45 +309,7 @@ impl Analyst {
                          std::future::pending().await // Wait forever if no subscription
                      }
                 } => {
-                    debug!("Analyst: Received Order Update for {}: {:?}", order_update.symbol, order_update.status);
-
-                    if let Some(context) = self.symbol_states.get_mut(&order_update.symbol) {
-                         // If order is Filled or Canceled, we clear the pending state immediately
-                         match order_update.status {
-                             OrderStatus::Filled => {
-                                 info!(
-                                     order_id = %order_update.order_id,
-                                     symbol = %order_update.symbol,
-                                     side = ?order_update.side,
-                                     "Analyst: Order FILLED. Updating last_entry_time."
-                                 );
-                                 context.position_manager.clear_pending();
-                                 if order_update.side == OrderSide::Buy {
-                                     context.last_entry_time = Some(order_update.timestamp.timestamp_millis());
-                                     context.last_entry_price = order_update.filled_avg_price;
-                                 } else if order_update.side == OrderSide::Sell {
-                                     if let (Some(entry), Some(exit)) = (context.last_entry_price, order_update.filled_avg_price) {
-                                         let pnl_pct = (exit - entry) / entry;
-                                         use rust_decimal::prelude::ToPrimitive;
-                                         if let Some(pct) = pnl_pct.to_f64() {
-                                             context.strategy.inject_trade_feedback(&order_update.symbol, pct);
-                                         }
-                                     }
-                                     context.last_entry_price = None;
-                                 }
-                             }
-                             OrderStatus::Canceled | OrderStatus::Expired | OrderStatus::Rejected => {
-                                 info!(
-                                     order_id = %order_update.order_id,
-                                     symbol = %order_update.symbol,
-                                     status = ?order_update.status,
-                                     "Analyst: Order resolved. Clearing pending state."
-                                 );
-                                 context.position_manager.clear_pending();
-                             }
-                             _ => {}
-                         }
-                    }
+                    self.handle_order_update(order_update);
                 }
 
                 Some(cmd) = self.cmd_rx.recv() => {
@@ -401,8 +363,59 @@ impl Analyst {
         .await
     }
 
+    /// Apply an execution report to the symbol state.
+    pub(crate) fn handle_order_update(&mut self, order_update: crate::domain::ports::OrderUpdate) {
+        debug!(
+            "Analyst: Received Order Update for {}: {:?}",
+            order_update.symbol, order_update.status
+        );
+
+        if let Some(context) = self.symbol_states.get_mut(&order_update.symbol) {
+            // If order is Filled or Canceled, we clear the pending state immediately
+            match order_update.status {
+                OrderStatus::Filled => {
+                    info!(
+                        order_id = %order_update.order_id,
+                        symbol = %order_update.symbol,
+                        side = ?order_update.side,
+                        "Analyst: Order FILLED. Updating last_entry_time."
+                    );
+                    context.position_manager.clear_pending();
+                    if order_update.side == OrderSide::Buy {
+                        context.last_entry_time = Some(order_update.timestamp.timestamp_millis());
+                        context.last_entry_price = order_update.filled_avg_price;
+                    } else if order_update.side == OrderSide::Sell {
+                        if let (Some(entry), Some(exit)) =
+                            (context.last_entry_price, order_update.filled_avg_price)
+                        {
+                            let pnl_pct = (exit - entry) / entry;
+                            use rust_decimal::prelude::ToPrimitive;
+                            if let Some(pct) = pnl_pct.to_f64() {
+                                context
+                                    .strategy
+                                    .inject_trade_feedback(&order_update.symbol, pct);
+                            }
+                        }
+                        context.last_entry_price = None;
+                    }
+                }
+                OrderStatus::Canceled | OrderStatus::Expired | OrderStatus::Rejected => {
+                    info!(
+                        order_id = %order_update.order_id,
+                        symbol = %order_update.symbol,
+                        status = ?order_update.status,
+                        "Analyst: Order resolved. Clearing pending state."
+                    );
+                    context.position_manager.clear_pending();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Run the whole pipeline for one closed candle.
     #[instrument(skip(self, candle), fields(symbol = %candle.symbol))]
-    async fn process_candle(&mut self, candle: crate::domain::trading::types::Candle) {
+    pub(crate) async fn process_candle(&mut self, candle: crate::domain::trading::types::Candle) {
         let symbol = candle.symbol.clone();
         let timestamp = candle.timestamp; // already in milliseconds
 

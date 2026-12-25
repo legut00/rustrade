@@ -2,12 +2,10 @@ use crate::application::agents::analyst_config::AnalystConfig;
 use crate::application::optimization::parallel_benchmark::ParallelBenchmarkRunner;
 use crate::application::optimization::simulator::{BacktestResult, Simulator};
 use crate::config::{Config, StrategyMode};
-use crate::domain::performance::metrics::PerformanceMetrics;
 use crate::domain::ports::MarketDataService;
 use crate::domain::risk::risk_appetite::RiskAppetite;
 use crate::domain::trading::fee_model::ConstantFeeModel;
 use crate::domain::trading::portfolio::Portfolio;
-use crate::domain::trading::types::{Order, OrderSide, Trade};
 use crate::infrastructure::mock::MockExecutionService;
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
@@ -224,19 +222,14 @@ impl BenchmarkEngine {
                 .execute_simulation(symbol, test_start, test_end, config.clone(), timeframe)
                 .await?;
 
-            let trades = orders_to_trades(&result.trades);
-            let metrics = PerformanceMetrics::calculate_time_series_metrics(
-                &trades,
-                &result.daily_closes,
-                result.initial_equity,
-            );
+            let metrics = result.metrics();
 
             results.push(WalkForwardResult {
                 test_start,
                 test_end,
                 oos_sharpe_ratio: metrics.sharpe_ratio,
                 oos_return_pct: result.total_return_pct,
-                oos_trade_count: trades.len(),
+                oos_trade_count: result.closed_trades.len(),
             });
         }
 
@@ -361,39 +354,4 @@ impl BenchmarkEngine {
             .run_multi_asset(symbols, start, end, timeframe)
             .await
     }
-}
-
-/// Convert backtest orders (Buy/Sell pairs) into Trade records for metrics.
-fn orders_to_trades(orders: &[Order]) -> Vec<Trade> {
-    let mut trades = Vec::new();
-    let mut open_position: Option<&Order> = None;
-    for order in orders {
-        match order.side {
-            OrderSide::Buy => open_position = Some(order),
-            OrderSide::Sell => {
-                if let Some(buy) = open_position {
-                    let pnl = (order.price - buy.price) * order.quantity;
-                    trades.push(Trade {
-                        id: order.id.clone(),
-                        symbol: order.symbol.clone(),
-                        side: OrderSide::Buy,
-                        entry_price: buy.price,
-                        exit_price: Some(order.price),
-                        quantity: order.quantity,
-                        pnl,
-                        entry_timestamp: buy.timestamp,
-                        exit_timestamp: Some(order.timestamp),
-                        strategy_used: None,
-                        regime_detected: None,
-                        entry_reason: None,
-                        exit_reason: None,
-                        slippage: None,
-                        fees: rust_decimal::Decimal::ZERO,
-                    });
-                    open_position = None;
-                }
-            }
-        }
-    }
-    trades
 }

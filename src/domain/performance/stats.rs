@@ -4,11 +4,16 @@ use rust_decimal::Decimal;
 pub struct Stats;
 
 impl Stats {
+    /// Trading days per year: 365 for crypto pairs (`BTC/USD`), 252 for stocks.
+    pub fn trading_days_per_year(symbol: &str) -> f64 {
+        if symbol.contains('/') { 365.0 } else { 252.0 }
+    }
+
     /// Calculate Sharpe Ratio using Decimal.
     ///
     /// returns: daily returns
-    /// annualize: if true, multiplies by sqrt(252)
-    pub fn sharpe_ratio(returns: &[Decimal], annualize: bool) -> Decimal {
+    /// periods_per_year: when given, the ratio is multiplied by its square root
+    pub fn sharpe_ratio(returns: &[Decimal], periods_per_year: Option<f64>) -> Decimal {
         if returns.len() < 2 {
             return Decimal::ZERO;
         }
@@ -34,13 +39,11 @@ impl Stats {
 
         if std_dev > rust_decimal_macros::dec!(1e-9) {
             let ratio = mean_return / std_dev;
-            if annualize {
-                let sqrt_252 =
-                    Decimal::from_f64_retain(15.874507866387544).unwrap_or(Decimal::ZERO);
-                ratio * sqrt_252
-            } else {
-                ratio
-            }
+            let scale = periods_per_year
+                .map(f64::sqrt)
+                .and_then(Decimal::from_f64_retain)
+                .unwrap_or(Decimal::ONE);
+            ratio * scale
         } else {
             Decimal::ZERO
         }
@@ -135,11 +138,21 @@ mod tests {
     #[test]
     fn test_sharpe_ratio() {
         let returns = vec![dec!(0.01), dec!(0.02), dec!(0.01), dec!(0.02)];
-        let sharpe = Stats::sharpe_ratio(&returns, false);
+        let sharpe = Stats::sharpe_ratio(&returns, None);
         assert!(sharpe > Decimal::ZERO);
 
         let returns_zero = vec![dec!(0.01), dec!(0.01), dec!(0.01)];
-        assert_eq!(Stats::sharpe_ratio(&returns_zero, false), Decimal::ZERO);
+        assert_eq!(Stats::sharpe_ratio(&returns_zero, None), Decimal::ZERO);
+    }
+
+    #[test]
+    fn sharpe_is_annualized_with_the_trading_calendar_of_the_asset() {
+        let returns = [dec!(0.01), dec!(0.03)]; // mean 0.02, sample deviation 0.0141421
+        let annualized = |symbol| {
+            Stats::sharpe_ratio(&returns, Some(Stats::trading_days_per_year(symbol))).round_dp(4)
+        };
+        assert_eq!(annualized("BTC/USD"), dec!(27.0185)); // sqrt(2) * sqrt(365)
+        assert_eq!(annualized("AAPL"), dec!(22.4499)); // sqrt(2) * sqrt(252)
     }
 
     #[test]

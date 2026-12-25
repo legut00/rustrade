@@ -1,166 +1,249 @@
 use crate::application::agents::analyst::{Analyst, AnalystDependencies};
-use crate::application::optimization::simulator::result::local_orders_to_trades;
+use crate::application::optimization::simulator::helpers::{
+    candle_timeframe, compare_to_benchmark,
+};
 use crate::application::optimization::simulator::{
     BacktestResult, InMemoryCandleRepository, Simulator,
 };
-use crate::domain::trading::portfolio::Portfolio;
-use crate::domain::trading::types::{Candle, MarketEvent, Order};
-use anyhow::Result;
+use crate::domain::performance::ledger::{EquityCurve, Fill, Ledger};
+use crate::domain::performance::stats::Stats;
+use crate::domain::ports::OrderUpdate;
+use crate::domain::trading::types::{
+    Candle, Order, OrderSide, OrderStatus, OrderType, Trade, TradeProposal,
+};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use tokio::sync::mpsc;
-use tracing::info;
+use tokio::sync::{broadcast, mpsc};
+use tracing::{info, warn};
+
+/// Trading stops for the rest of the run once this much of the initial capital is lost.
+const MAX_LOSS_PCT: Decimal = dec!(50);
+/// Largest difference tolerated between the ledger and the execution service, in cash.
+const CASH_TOLERANCE: Decimal = dec!(0.01);
+
+/// What a run produced, before comparing it with buy and hold or a benchmark.
+struct SimulationOutcome {
+    initial_equity: Decimal,
+    final_equity: Decimal,
+    fills: Vec<Order>,
+    closed_trades: Vec<Trade>,
+    total_fees: Decimal,
+    max_drawdown_pct: Decimal,
+    daily_equity: Vec<(i64, Decimal)>,
+}
 
 impl Simulator {
-    /// Common core simulation runner that feeds candles, executes proposals, and handles risk/drawdowns.
-    async fn run_simulation_core(
+    async fn build_analyst(
         &self,
-        bars_owned: Vec<Candle>,
-        candle_repo_candles: Vec<Candle>,
-    ) -> Result<(Decimal, Vec<Order>, Portfolio)> {
-        let initial_portfolio = self.execution_service.get_portfolio().await?;
-        let initial_equity = initial_portfolio.cash;
+        bars: &[Candle],
+        proposal_tx: mpsc::Sender<TradeProposal>,
+    ) -> Result<Analyst> {
+        use crate::application::monitoring::agent_status::AgentStatusRegistry;
+        use crate::application::monitoring::connection_health_service::{
+            ConnectionHealthService, ConnectionStatus,
+        };
 
-        let (market_tx, market_rx) = mpsc::channel(1000);
-        let (proposal_tx, mut proposal_rx) = mpsc::channel(100);
-
-        let sim_config = self.config.clone();
+        // The simulator drives the analyst directly, so its input channels stay unused.
+        let (_market_tx, market_rx) = mpsc::channel(1);
+        let (_cmd_tx, cmd_rx) = mpsc::channel(1);
+        let health = Arc::new(ConnectionHealthService::new());
+        health
+            .set_market_data_status(
+                ConnectionStatus::Online,
+                Some("Simulation Started".to_string()),
+            )
+            .await;
         let strategy = crate::application::strategies::StrategyFactory::create(
-            sim_config.strategy.strategy_mode,
-            &sim_config,
+            self.config.strategy.strategy_mode,
+            &self.config,
         );
+        let timeframe = candle_timeframe(bars).unwrap_or(self.config.strategy.primary_timeframe);
 
-        let (_analyst_cmd_tx, analyst_cmd_rx) = mpsc::channel(1);
-
-        let mut analyst = Analyst::new(
+        Ok(Analyst::new(
             market_rx,
-            analyst_cmd_rx,
+            cmd_rx,
             proposal_tx,
-            sim_config,
+            self.config.clone(),
             strategy,
             AnalystDependencies {
                 execution_service: self.execution_service.clone(),
                 market_service: self.market_data.clone(),
-                candle_repository: Some(Arc::new(InMemoryCandleRepository::new(
-                    candle_repo_candles,
-                ))),
+                candle_repository: Some(Arc::new(InMemoryCandleRepository::new(bars.to_vec()))),
                 strategy_repository: None,
                 win_rate_provider: None,
                 ui_candle_tx: None,
                 spread_cache: Arc::new(
                     crate::application::market_data::spread_cache::SpreadCache::new(),
                 ),
-                connection_health_service: {
-                    let health = Arc::new(crate::application::monitoring::connection_health_service::ConnectionHealthService::new());
-                    health.set_market_data_status(
-                        crate::application::monitoring::connection_health_service::ConnectionStatus::Online,
-                        Some("Simulation Started".to_string())
-                    ).await;
-                    health
-                },
-                agent_registry: Arc::new(
-                    crate::application::monitoring::agent_status::AgentStatusRegistry::new(
-                        crate::infrastructure::observability::Metrics::new()?,
-                    ),
-                ),
+                connection_health_service: health,
+                agent_registry: Arc::new(AgentStatusRegistry::new(
+                    crate::infrastructure::observability::Metrics::new()?,
+                )),
             },
-        );
+        )
+        .with_candle_timeframe(timeframe))
+    }
 
-        let analyst_handle = tokio::spawn(async move {
-            analyst.run().await;
-        });
+    /// Run the bars one by one, in order:
+    ///
+    /// 1. orders decided on earlier bars fill at the open of this one;
+    /// 2. equity is marked at the close;
+    /// 3. the analyst sees the closed bar, and its proposals wait for the next bar of
+    ///    their symbol.
+    ///
+    /// A proposal made on the last bar is never filled.
+    async fn run_simulation(&self, bars: &[Candle]) -> Result<SimulationOutcome> {
+        if bars.windows(2).any(|w| w[0].timestamp > w[1].timestamp) {
+            bail!("Simulator: bars are not in chronological order");
+        }
+        let first = bars.first().context("Simulator: no bars to simulate")?;
+        let portfolio = self.execution_service.get_portfolio().await?;
+        let initial_equity = portfolio.cash;
+        if initial_equity <= Decimal::ZERO {
+            bail!("Simulator: initial cash is {initial_equity}");
+        }
+        if portfolio.positions.values().any(|p| !p.quantity.is_zero()) {
+            bail!("Simulator: the initial portfolio must not hold positions");
+        }
 
-        // Spawn Feeder
-        let feeder_handle = tokio::spawn(async move {
-            for bar in bars_owned {
-                let event = MarketEvent::Candle(bar);
-                if market_tx.send(event).await.is_err() {
-                    break;
-                }
-            }
-        });
+        let (proposal_tx, mut proposal_rx) = mpsc::channel(100);
+        let mut analyst = self.build_analyst(bars, proposal_tx).await?;
+        let mut updates = self.execution_service.subscribe_order_updates().await?;
 
-        let mut executed_trades = Vec::new();
-        let max_drawdown_pct = Decimal::new(-50, 0); // -50% max loss
+        let mut ledger = Ledger::new(initial_equity);
+        let mut curve = EquityCurve::new(first.timestamp, initial_equity);
+        let mut fills = Vec::new();
+        let mut waiting: Vec<TradeProposal> = Vec::new();
+        let mut closes: BTreeMap<String, Decimal> = BTreeMap::new();
+        let mut final_equity = initial_equity;
+        let mut halted = false;
 
-        while let Some(prop) = proposal_rx.recv().await {
-            // Circuit Breaker: Check equity before executing
-            if let Ok(portfolio) = self.execution_service.get_portfolio().await {
-                let mut current_equity = portfolio.cash;
-                for pos in portfolio.positions.values() {
-                    let price = if pos.symbol == prop.symbol {
-                        prop.price
-                    } else {
-                        pos.average_price
+        for group in bars.chunk_by(|a, b| a.timestamp == b.timestamp) {
+            for bar in group {
+                let (due, later): (Vec<_>, Vec<_>) =
+                    waiting.into_iter().partition(|p| p.symbol == bar.symbol);
+                waiting = later;
+                for proposal in due {
+                    let Some((order, fill)) = self
+                        .fill_at_open(&proposal, bar, &mut updates, &mut analyst)
+                        .await?
+                    else {
+                        continue;
                     };
-                    current_equity += pos.quantity * price;
+                    ledger.apply(&fill)?;
+                    fills.push(order);
                 }
-
-                let drawdown_pct = if !initial_equity.is_zero() {
-                    (current_equity - initial_equity)
-                        .checked_div(initial_equity)
-                        .map(|r| r * Decimal::from(100))
-                        .unwrap_or(Decimal::ZERO)
-                } else {
-                    Decimal::ZERO
-                };
-
-                if drawdown_pct < max_drawdown_pct {
-                    info!(
-                        "Simulator: CIRCUIT BREAKER TRIGGERED! Drawdown {:.2}% < {:.2}%. Halting trading.",
-                        drawdown_pct, max_drawdown_pct
-                    );
-                    break;
-                }
+                closes.insert(bar.symbol.clone(), bar.close);
             }
 
-            let costs = self
-                .config
-                .fee_model
-                .calculate_cost(prop.quantity, prop.price, prop.side);
-            let slippage_amount = costs.slippage_cost;
-            let slippage_per_unit = if prop.quantity.is_zero() {
-                Decimal::ZERO
-            } else {
-                slippage_amount
-                    .checked_div(prop.quantity)
-                    .unwrap_or(Decimal::ZERO)
-            };
-            let execution_price = match prop.side {
-                crate::domain::trading::types::OrderSide::Buy => prop.price + slippage_per_unit,
-                crate::domain::trading::types::OrderSide::Sell => prop.price - slippage_per_unit,
-            };
+            final_equity = ledger.equity(&closes)?;
+            curve.record(group[0].timestamp, final_equity);
+            if halted {
+                continue;
+            }
+            let loss_pct = (initial_equity - final_equity) / initial_equity * dec!(100);
+            if loss_pct > MAX_LOSS_PCT {
+                info!("Simulator: CIRCUIT BREAKER, {loss_pct:.2}% lost. Halting trading.");
+                halted = true;
+                waiting.clear();
+                continue;
+            }
 
-            let order = crate::domain::trading::types::Order {
-                id: uuid::Uuid::new_v4().to_string(),
-                symbol: prop.symbol.clone(),
-                side: prop.side,
-                price: execution_price,
-                quantity: prop.quantity,
-                order_type: crate::domain::trading::types::OrderType::Market,
-                status: crate::domain::trading::types::OrderStatus::Filled,
-                timestamp: prop.timestamp,
-                correlation_id: prop.correlation_id.clone(),
-                stop_loss: prop.stop_loss,
-            };
-
-            if let Err(e) = self.execution_service.execute(&order).await {
-                tracing::warn!(
-                    "Simulator: Failed to execute order (id={}): {}",
-                    order.id,
-                    e
-                );
-            } else {
-                executed_trades.push(order);
+            for bar in group {
+                analyst.process_candle(bar.clone()).await;
+                while let Ok(proposal) = proposal_rx.try_recv() {
+                    waiting.push(proposal);
+                }
             }
         }
 
-        feeder_handle.await?;
-        analyst_handle.await?;
+        let cash = self.execution_service.get_portfolio().await?.cash;
+        if (cash - ledger.cash()).abs() > CASH_TOLERANCE {
+            bail!(
+                "Simulator: accounting mismatch, the ledger has {} in cash and the execution service {}",
+                ledger.cash(),
+                cash
+            );
+        }
 
-        let final_portfolio = self.execution_service.get_portfolio().await?;
-        Ok((initial_equity, executed_trades, final_portfolio))
+        Ok(SimulationOutcome {
+            initial_equity,
+            final_equity,
+            fills,
+            total_fees: ledger.total_fees(),
+            closed_trades: ledger.into_closed_trades(),
+            max_drawdown_pct: curve.max_drawdown_pct(),
+            daily_equity: curve.into_daily(),
+        })
+    }
+
+    /// Execute a proposal at the open of `bar`, slippage included, and return what was
+    /// really filled. `None` when the execution service rejects the order.
+    async fn fill_at_open(
+        &self,
+        proposal: &TradeProposal,
+        bar: &Candle,
+        updates: &mut broadcast::Receiver<OrderUpdate>,
+        analyst: &mut Analyst,
+    ) -> Result<Option<(Order, Fill)>> {
+        let slippage = self
+            .config
+            .fee_model
+            .calculate_cost(Decimal::ONE, bar.open, proposal.side)
+            .slippage_cost;
+        let order = Order {
+            id: uuid::Uuid::new_v4().to_string(),
+            symbol: proposal.symbol.clone(),
+            side: proposal.side,
+            price: match proposal.side {
+                OrderSide::Buy => bar.open + slippage,
+                OrderSide::Sell => bar.open - slippage,
+            },
+            quantity: proposal.quantity,
+            order_type: OrderType::Market,
+            status: OrderStatus::Filled,
+            timestamp: bar.timestamp,
+            correlation_id: proposal.correlation_id.clone(),
+            stop_loss: proposal.stop_loss,
+        };
+
+        if let Err(e) = self.execution_service.execute(&order).await {
+            warn!("Simulator: order {} was not executed: {e}", order.id);
+            return Ok(None);
+        }
+
+        let mut executed = None;
+        while let Ok(update) = updates.try_recv() {
+            if update.order_id == order.id && update.status == OrderStatus::Filled {
+                let price = update.filled_avg_price.unwrap_or(order.price);
+                let fill = Fill {
+                    order_id: order.id.clone(),
+                    symbol: order.symbol.clone(),
+                    side: order.side,
+                    quantity: update.filled_qty,
+                    price,
+                    fee: update.fees.context("Simulator: fill without fees")?,
+                    timestamp: order.timestamp,
+                };
+                executed = Some((
+                    Order {
+                        quantity: update.filled_qty,
+                        price,
+                        ..order.clone()
+                    },
+                    fill,
+                ));
+            }
+            analyst.handle_order_update(update);
+        }
+        if executed.is_none() {
+            bail!("Simulator: no execution report for order {}", order.id);
+        }
+        Ok(executed)
     }
 
     pub async fn run_with_bars(
@@ -171,154 +254,12 @@ impl Simulator {
         end: DateTime<Utc>,
         spy_bars: Option<Vec<Candle>>,
     ) -> Result<BacktestResult> {
-        if bars.is_empty() {
-            anyhow::bail!(
-                "Simulator: no bars provided for {} in run_with_bars",
-                symbol
-            );
-        }
-        let bars_owned: Vec<Candle> = bars.to_vec();
-
-        // Pre-process bars to extract daily closes
-        let mut daily_map: std::collections::BTreeMap<String, (i64, Decimal)> =
-            std::collections::BTreeMap::new();
-
-        for bar in bars {
-            let dt = chrono::DateTime::from_timestamp(bar.timestamp, 0)
-                .unwrap_or_default()
-                .with_timezone(&Utc);
-            let date_key = dt.format("%Y-%m-%d").to_string();
-            let close = bar.close;
-            daily_map.insert(date_key, (dt.timestamp_millis(), close));
-        }
-
-        let daily_closes: Vec<(i64, Decimal)> = daily_map.values().cloned().collect();
-
-        let candle_repo_candles: Vec<Candle> = bars
-            .iter()
-            .map(|b| Candle {
-                symbol: symbol.to_string(),
-                open: b.open,
-                high: b.high,
-                low: b.low,
-                close: b.close,
-                volume: b.volume,
-                timestamp: b.timestamp,
-            })
-            .collect();
-
-        let start_price = bars.first().map(|b| b.close).unwrap_or(Decimal::ZERO);
-        let last_close = bars.last().map(|b| b.close).unwrap_or(Decimal::ZERO);
-
-        let (initial_equity, executed_trades, final_portfolio) = self
-            .run_simulation_core(bars_owned, candle_repo_candles)
-            .await?;
-
-        let mut final_equity = final_portfolio.cash;
-        for pos in final_portfolio.positions.values() {
-            if pos.symbol == symbol {
-                final_equity += pos.quantity * last_close;
-            }
-        }
-
-        let mut total_return_pct = if !initial_equity.is_zero() {
-            (final_equity - initial_equity)
-                .checked_div(initial_equity)
-                .map(|r| r * Decimal::from(100))
-                .unwrap_or(Decimal::ZERO)
-        } else {
-            Decimal::ZERO
-        };
-
-        let min_return = Decimal::new(-100, 0);
-        if total_return_pct < min_return {
-            total_return_pct = min_return;
-        }
-
-        let buy_and_hold_return_pct = if !start_price.is_zero() {
-            (last_close - start_price)
-                .checked_div(start_price)
-                .map(|r| r * Decimal::from(100))
-                .unwrap_or(Decimal::ZERO)
-        } else {
-            Decimal::ZERO
-        };
-
-        let spy_bars_resolved: Vec<Candle> = if let Some(s) = spy_bars {
-            s
-        } else {
-            self.market_data
-                .get_historical_bars("SPY", start, end, "1Day")
-                .await
-                .unwrap_or_default()
-        };
-
-        let (alpha, beta, benchmark_correlation) = if !spy_bars_resolved.is_empty()
-            && daily_closes.len() > 1
-        {
-            let spy_bars_ref = &spy_bars_resolved;
-            let mut strategy_returns = Vec::new();
-            for i in 1..daily_closes.len() {
-                let prev_price = daily_closes[i - 1].1;
-                let curr_price = daily_closes[i].1;
-                if prev_price > Decimal::ZERO {
-                    strategy_returns.push((curr_price - prev_price) / prev_price);
-                }
-            }
-
-            let mut spy_daily_map: std::collections::BTreeMap<String, Decimal> =
-                std::collections::BTreeMap::new();
-            for bar in spy_bars_ref {
-                let dt = chrono::DateTime::from_timestamp(bar.timestamp, 0)
-                    .unwrap_or_default()
-                    .with_timezone(&Utc);
-                let date_key = dt.format("%Y-%m-%d").to_string();
-                spy_daily_map.insert(date_key, bar.close);
-            }
-
-            let mut benchmark_returns = Vec::new();
-            for i in 1..daily_closes.len() {
-                let prev_ts = daily_closes[i - 1].0;
-                let curr_ts = daily_closes[i].0;
-                let prev_dt = chrono::DateTime::from_timestamp(prev_ts / 1000, 0)
-                    .unwrap_or_default()
-                    .format("%Y-%m-%d")
-                    .to_string();
-                let curr_dt = chrono::DateTime::from_timestamp(curr_ts / 1000, 0)
-                    .unwrap_or_default()
-                    .format("%Y-%m-%d")
-                    .to_string();
-
-                if let (Some(&prev_spy), Some(&curr_spy)) =
-                    (spy_daily_map.get(&prev_dt), spy_daily_map.get(&curr_dt))
-                    && prev_spy > Decimal::ZERO
-                {
-                    benchmark_returns.push((curr_spy - prev_spy) / prev_spy);
-                }
-            }
-
-            if strategy_returns.len() == benchmark_returns.len() && !strategy_returns.is_empty() {
-                Self::calculate_alpha_beta(&strategy_returns, &benchmark_returns)
-            } else {
-                (0.0, 0.0, 0.0)
-            }
-        } else {
-            (0.0, 0.0, 0.0)
-        };
-
-        Ok(BacktestResult {
-            trades: executed_trades,
-            initial_equity,
-            final_equity,
-            total_return_pct,
-            buy_and_hold_return_pct,
-            daily_closes,
-            alpha,
-            beta,
-            benchmark_correlation,
-        })
+        self.run_with_multi_bars(&[symbol.to_string()], bars, start, end, spy_bars)
+            .await
     }
 
+    /// Run a backtest on chronologically ordered bars of one or more symbols. Buy and hold
+    /// refers to the first symbol.
     pub async fn run_with_multi_bars(
         &self,
         symbols: &[String],
@@ -327,199 +268,53 @@ impl Simulator {
         end: DateTime<Utc>,
         spy_bars: Option<Vec<Candle>>,
     ) -> Result<BacktestResult> {
+        let reference = symbols.first().context("Simulator: no symbols provided")?;
         if bars.is_empty() {
-            anyhow::bail!("Simulator: no bars provided in run_with_multi_bars");
-        }
-        let bars_owned = bars.to_vec();
-
-        let mut daily_prices: std::collections::HashMap<String, Vec<(i64, Decimal)>> =
-            std::collections::HashMap::new();
-
-        let mut grouped_bars: std::collections::HashMap<String, Vec<Candle>> =
-            std::collections::HashMap::new();
-        for bar in bars {
-            grouped_bars
-                .entry(bar.symbol.clone())
-                .or_default()
-                .push(bar.clone());
+            bail!("Simulator: no bars provided for {}", symbols.join(", "));
         }
 
-        for (symbol, symbol_bars) in &grouped_bars {
-            let mut daily_map: std::collections::BTreeMap<String, (i64, Decimal)> =
-                std::collections::BTreeMap::new();
-            for bar in symbol_bars {
-                let dt = chrono::DateTime::from_timestamp(bar.timestamp, 0)
-                    .unwrap_or_default()
-                    .with_timezone(&Utc);
-                let date_key = dt.format("%Y-%m-%d").to_string();
-                daily_map.insert(date_key, (bar.timestamp, bar.close));
-            }
-            let closes: Vec<(i64, Decimal)> = daily_map.values().cloned().collect();
-            daily_prices.insert(symbol.clone(), closes);
-        }
+        let outcome = self.run_simulation(bars).await?;
 
-        let (initial_equity, executed_trades, final_portfolio) =
-            self.run_simulation_core(bars_owned, bars.to_vec()).await?;
-
-        let mut final_equity = final_portfolio.cash;
-        for pos in final_portfolio.positions.values() {
-            let last_close = grouped_bars
-                .get(&pos.symbol)
-                .and_then(|v| v.last())
-                .map(|b| b.close)
-                .unwrap_or(pos.average_price);
-            final_equity += pos.quantity * last_close;
-        }
-
-        let mut total_return_pct = if !initial_equity.is_zero() {
-            (final_equity - initial_equity)
-                .checked_div(initial_equity)
-                .map(|r| r * Decimal::from(100))
-                .unwrap_or(Decimal::ZERO)
-        } else {
-            Decimal::ZERO
-        };
-
-        let min_return = Decimal::new(-100, 0);
-        if total_return_pct < min_return {
-            total_return_pct = min_return;
-        }
-
-        let first_symbol = symbols.first().map(|s| s.as_str()).unwrap_or("");
-        let start_price = grouped_bars
-            .get(first_symbol)
-            .and_then(|v| v.first())
-            .map(|b| b.close)
-            .unwrap_or(Decimal::ZERO);
-        let last_close = grouped_bars
-            .get(first_symbol)
-            .and_then(|v| v.last())
-            .map(|b| b.close)
-            .unwrap_or(Decimal::ZERO);
-
-        let buy_and_hold_return_pct = if !start_price.is_zero() {
-            (last_close - start_price)
-                .checked_div(start_price)
-                .map(|r| r * Decimal::from(100))
-                .unwrap_or(Decimal::ZERO)
-        } else {
-            Decimal::ZERO
-        };
-
-        let spy_bars_resolved: Vec<Candle> = if let Some(s) = spy_bars {
-            s
-        } else {
-            self.market_data
+        let benchmark_bars = match spy_bars {
+            Some(bars) => bars,
+            None => self
+                .market_data
                 .get_historical_bars("SPY", start, end, "1Day")
                 .await
-                .unwrap_or_default()
+                .unwrap_or_default(),
         };
+        let (alpha, beta, benchmark_correlation) =
+            compare_to_benchmark(&outcome.daily_equity, &benchmark_bars);
 
-        let trades_realized = local_orders_to_trades(&executed_trades);
-
-        let mut daily_closes_flat = Vec::new();
-        let mut benchmark_returns = Vec::new();
-        if !daily_prices.is_empty() {
-            let mut unique_timestamps: std::collections::BTreeSet<i64> =
-                std::collections::BTreeSet::new();
-            for prices in daily_prices.values() {
-                for &(ts, _) in prices {
-                    unique_timestamps.insert(ts);
-                }
-            }
-
-            let mut price_lookups: std::collections::HashMap<
-                String,
-                std::collections::BTreeMap<i64, Decimal>,
-            > = std::collections::HashMap::new();
-            for (symbol, prices) in &daily_prices {
-                let mut entry = std::collections::BTreeMap::new();
-                for &(ts, price) in prices {
-                    entry.insert(ts, price);
-                }
-                price_lookups.insert(symbol.clone(), entry);
-            }
-
-            for ts in unique_timestamps {
-                let mut realized_pnl = Decimal::ZERO;
-                let mut unrealized_pnl = Decimal::ZERO;
-
-                for trade in &trades_realized {
-                    let entry_ts = trade.entry_timestamp / 1000;
-                    let exit_ts = trade.exit_timestamp.map(|t| t / 1000).unwrap_or(i64::MAX);
-
-                    if exit_ts <= ts {
-                        realized_pnl += trade.pnl;
-                    } else if entry_ts <= ts {
-                        let close_price = price_lookups
-                            .get(&trade.symbol)
-                            .and_then(|lookup| lookup.range(..=ts).next_back().map(|(_, &p)| p))
-                            .unwrap_or(trade.entry_price);
-
-                        unrealized_pnl += (close_price - trade.entry_price) * trade.quantity;
-                    }
-                }
-                daily_closes_flat.push((ts * 1000, initial_equity + realized_pnl + unrealized_pnl));
-            }
-
-            if !spy_bars_resolved.is_empty() && daily_closes_flat.len() > 1 {
-                let mut spy_daily_map: std::collections::BTreeMap<String, Decimal> =
-                    std::collections::BTreeMap::new();
-                for bar in &spy_bars_resolved {
-                    let dt = chrono::DateTime::from_timestamp(bar.timestamp, 0)
-                        .unwrap_or_default()
-                        .with_timezone(&Utc);
-                    let date_key = dt.format("%Y-%m-%d").to_string();
-                    spy_daily_map.insert(date_key, bar.close);
-                }
-
-                for i in 1..daily_closes_flat.len() {
-                    let prev_ts = daily_closes_flat[i - 1].0;
-                    let curr_ts = daily_closes_flat[i].0;
-                    let prev_dt = chrono::DateTime::from_timestamp(prev_ts / 1000, 0)
-                        .unwrap_or_default()
-                        .format("%Y-%m-%d")
-                        .to_string();
-                    let curr_dt = chrono::DateTime::from_timestamp(curr_ts / 1000, 0)
-                        .unwrap_or_default()
-                        .format("%Y-%m-%d")
-                        .to_string();
-
-                    if let (Some(&prev_spy), Some(&curr_spy)) =
-                        (spy_daily_map.get(&prev_dt), spy_daily_map.get(&curr_dt))
-                        && prev_spy > Decimal::ZERO
-                    {
-                        benchmark_returns.push((curr_spy - prev_spy) / prev_spy);
-                    }
-                }
-            }
-        }
-
-        let metrics =
-            crate::domain::performance::metrics::PerformanceMetrics::calculate_multi_asset(
-                &trades_realized,
-                initial_equity,
-                &daily_prices,
-                if benchmark_returns.is_empty() {
-                    None
-                } else {
-                    Some(&benchmark_returns)
-                },
-            );
-
-        let alpha = metrics.alpha;
-        let beta = metrics.beta;
+        let mut closes = bars
+            .iter()
+            .filter(|bar| &bar.symbol == reference)
+            .map(|bar| bar.close);
+        let first_close = closes.next().unwrap_or(Decimal::ZERO);
+        let last_close = closes.next_back().unwrap_or(first_close);
 
         Ok(BacktestResult {
-            trades: executed_trades,
-            initial_equity,
-            final_equity,
-            total_return_pct,
-            buy_and_hold_return_pct,
-            daily_closes: daily_closes_flat,
+            total_return_pct: change_pct(outcome.initial_equity, outcome.final_equity),
+            buy_and_hold_return_pct: change_pct(first_close, last_close),
+            trades: outcome.fills,
+            closed_trades: outcome.closed_trades,
+            total_fees: outcome.total_fees,
+            initial_equity: outcome.initial_equity,
+            final_equity: outcome.final_equity,
+            max_drawdown_pct: outcome.max_drawdown_pct,
+            daily_equity: outcome.daily_equity,
+            periods_per_year: Stats::trading_days_per_year(reference),
             alpha,
             beta,
-            benchmark_correlation: 0.0,
+            benchmark_correlation,
         })
     }
+}
+
+/// Percentage change between two values, zero when the first one is not positive.
+fn change_pct(from: Decimal, to: Decimal) -> Decimal {
+    if from <= Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    (to - from) / from * dec!(100)
 }

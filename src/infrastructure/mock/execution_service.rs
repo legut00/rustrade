@@ -115,16 +115,16 @@ impl ExecutionService for MockExecutionService {
             order.id, order.price, execution_price, price_impact, commission
         );
 
-        match order.side {
+        let (filled_qty, fees) = match order.side {
             OrderSide::Buy => {
                 let total_needed = cost + commission;
-                if port.cash < total_needed {
-                    // Reduce quantity to what cash allows (no margin / no negative cash)
-                    let available_for_cost = (port.cash - commission).max(Decimal::ZERO);
-                    let affordable_qty = available_for_cost
-                        .checked_div(execution_price)
+                let (quantity, commission) = if port.cash < total_needed {
+                    // Reduce quantity to what cash allows, fees included (no margin / no
+                    // negative cash). Fees are proportional to the quantity.
+                    let affordable_qty = (port.cash.max(Decimal::ZERO) * order.quantity)
+                        .checked_div(total_needed)
                         .unwrap_or(Decimal::ZERO)
-                        .round_dp(4);
+                        .round_dp_with_strategy(4, rust_decimal::RoundingStrategy::ToZero);
                     if affordable_qty <= Decimal::ZERO {
                         info!(
                             "MockExecution: Order {} REJECTED — insufficient cash (need ${}, have ${})",
@@ -136,50 +136,36 @@ impl ExecutionService for MockExecutionService {
                             port.cash
                         ));
                     }
-                    // Execute with reduced quantity
-                    let reduced_cost = execution_price * affordable_qty;
-                    let reduced_commission = self
-                        .fee_model
-                        .calculate_cost(affordable_qty, execution_price, order.side)
-                        .fee;
                     info!(
                         "MockExecution: Order {} reduced qty {} -> {} (cash ${} < needed ${})",
                         order.id, order.quantity, affordable_qty, port.cash, total_needed
                     );
-                    port.cash -= reduced_cost + reduced_commission;
-                    let pos = port.positions.entry(order.symbol.clone()).or_insert(
-                        crate::domain::trading::portfolio::Position {
-                            symbol: order.symbol.clone(),
-                            quantity: Decimal::ZERO,
-                            average_price: Decimal::ZERO,
-                        },
-                    );
-                    let total_qty = pos.quantity + affordable_qty;
-                    let total_cost_pos = (pos.quantity * pos.average_price) + reduced_cost;
-                    if total_qty > Decimal::ZERO {
-                        pos.average_price = total_cost_pos
-                            .checked_div(total_qty)
-                            .unwrap_or(Decimal::ZERO);
-                    }
-                    pos.quantity = total_qty;
+                    let reduced =
+                        self.fee_model
+                            .calculate_cost(affordable_qty, execution_price, order.side);
+                    (affordable_qty, reduced.fee)
                 } else {
-                    port.cash -= total_needed;
-                    let pos = port.positions.entry(order.symbol.clone()).or_insert(
-                        crate::domain::trading::portfolio::Position {
-                            symbol: order.symbol.clone(),
-                            quantity: Decimal::ZERO,
-                            average_price: Decimal::ZERO,
-                        },
-                    );
-                    let total_qty = pos.quantity + order.quantity;
-                    let total_cost_pos = (pos.quantity * pos.average_price) + cost;
-                    if total_qty > Decimal::ZERO {
-                        pos.average_price = total_cost_pos
-                            .checked_div(total_qty)
-                            .unwrap_or(Decimal::ZERO);
-                    }
-                    pos.quantity = total_qty;
+                    (order.quantity, commission)
+                };
+
+                let cost = execution_price * quantity;
+                port.cash -= cost + commission;
+                let pos = port.positions.entry(order.symbol.clone()).or_insert(
+                    crate::domain::trading::portfolio::Position {
+                        symbol: order.symbol.clone(),
+                        quantity: Decimal::ZERO,
+                        average_price: Decimal::ZERO,
+                    },
+                );
+                let total_qty = pos.quantity + quantity;
+                let total_cost_pos = (pos.quantity * pos.average_price) + cost;
+                if total_qty > Decimal::ZERO {
+                    pos.average_price = total_cost_pos
+                        .checked_div(total_qty)
+                        .unwrap_or(Decimal::ZERO);
                 }
+                pos.quantity = total_qty;
+                (quantity, commission)
             }
             OrderSide::Sell => {
                 // Prevent selling more than we hold
@@ -239,10 +225,15 @@ impl ExecutionService for MockExecutionService {
                     },
                 );
                 pos.quantity -= sell_qty;
+                (sell_qty, sell_commission + funding_cost)
             }
-        }
+        };
 
-        self.orders.write().await.push(order.clone());
+        self.orders.write().await.push(Order {
+            quantity: filled_qty,
+            price: execution_price,
+            ..order.clone()
+        });
 
         let update_timestamp = chrono::DateTime::from_timestamp(
             order.timestamp / 1000,
@@ -256,10 +247,10 @@ impl ExecutionService for MockExecutionService {
             symbol: order.symbol.clone(),
             side: order.side,
             status: OrderStatus::Filled,
-            filled_qty: order.quantity,
+            filled_qty,
             filled_avg_price: Some(execution_price),
             timestamp: update_timestamp,
-            fees: Some(commission),
+            fees: Some(fees),
         });
 
         info!(
@@ -314,5 +305,47 @@ impl ExecutionService for MockExecutionService {
 
     async fn subscribe_order_updates(&self) -> Result<broadcast::Receiver<OrderUpdate>> {
         Ok(self.order_update_sender.subscribe())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::trading::fee_model::TieredFeeModel;
+    use crate::domain::trading::types::OrderType;
+    use rust_decimal_macros::dec;
+
+    #[tokio::test]
+    async fn a_buy_reduced_by_cash_reports_what_was_filled() {
+        let mut portfolio = Portfolio::new();
+        portfolio.cash = dec!(500);
+        let service = MockExecutionService::with_costs(
+            Arc::new(RwLock::new(portfolio)),
+            Arc::new(TieredFeeModel::new(dec!(0.0025), dec!(0.0025), dec!(0))),
+        );
+        let mut updates = service.subscribe_order_updates().await.unwrap();
+        let order = Order {
+            id: "o1".to_string(),
+            symbol: "BTC/USD".to_string(),
+            side: OrderSide::Buy,
+            price: dec!(100),
+            quantity: dec!(10),
+            order_type: OrderType::Market,
+            status: OrderStatus::Filled,
+            timestamp: 1_750_000_000_000,
+            correlation_id: None,
+            stop_loss: None,
+        };
+
+        service.execute(&order).await.unwrap();
+
+        // 500 / (100 * 1.0025) = 4.98753..., rounded down to 4 decimals
+        let update = updates.try_recv().unwrap();
+        assert_eq!(update.filled_qty, dec!(4.9875));
+        assert_eq!(update.fees, Some(dec!(1.246875)));
+        let recorded = &service.get_today_orders().await.unwrap()[0];
+        assert_eq!(recorded.quantity, dec!(4.9875));
+        let cash = service.get_portfolio().await.unwrap().cash;
+        assert_eq!(cash, dec!(0.003125));
     }
 }

@@ -120,7 +120,10 @@ pub fn calculate_metrics_from_orders(orders: &[Order]) -> (Decimal, Decimal) {
     };
 
     // calculate annualized Sharpe ratio
-    let sharpe = Stats::sharpe_ratio(&daily_returns, true);
+    let days_per_year = orders
+        .first()
+        .map(|order| Stats::trading_days_per_year(&order.symbol));
+    let sharpe = Stats::sharpe_ratio(&daily_returns, days_per_year);
 
     (sharpe, win_rate)
 }

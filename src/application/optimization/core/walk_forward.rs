@@ -430,52 +430,13 @@ pub(crate) fn backtest_result_to_opt_result_impl(
     config: AnalystConfig,
     result: BacktestResult,
 ) -> OptimizationResult {
-    let mut trades: Vec<crate::domain::trading::types::Trade> = Vec::new();
-    let mut open_position: Option<&crate::domain::trading::types::Order> = None;
-
-    for order in &result.trades {
-        match order.side {
-            crate::domain::trading::types::OrderSide::Buy => {
-                open_position = Some(order);
-            }
-            crate::domain::trading::types::OrderSide::Sell => {
-                if let Some(buy_order) = open_position {
-                    let pnl = (order.price - buy_order.price) * order.quantity;
-                    trades.push(crate::domain::trading::types::Trade {
-                        id: order.id.clone(),
-                        symbol: order.symbol.clone(),
-                        side: crate::domain::trading::types::OrderSide::Buy,
-                        entry_price: buy_order.price,
-                        exit_price: Some(order.price),
-                        quantity: order.quantity,
-                        pnl,
-                        entry_timestamp: buy_order.timestamp,
-                        exit_timestamp: Some(order.timestamp),
-                        strategy_used: None,
-                        regime_detected: None,
-                        entry_reason: None,
-                        exit_reason: None,
-                        slippage: None,
-                        fees: rust_decimal::Decimal::ZERO,
-                    });
-                    open_position = None;
-                }
-            }
-        }
-    }
-
-    let metrics =
-        crate::domain::performance::metrics::PerformanceMetrics::calculate_time_series_metrics(
-            &trades,
-            &result.daily_closes,
-            result.initial_equity,
-        );
+    let metrics = result.metrics();
 
     let mut opt_result = OptimizationResult {
         params: config,
         sharpe_ratio: Decimal::from_f64_retain(metrics.sharpe_ratio).unwrap_or(Decimal::ZERO),
         total_return: result.total_return_pct,
-        max_drawdown: metrics.max_drawdown_pct,
+        max_drawdown: -result.max_drawdown_pct,
         win_rate: Decimal::from_f64_retain(metrics.win_rate).unwrap_or(Decimal::ZERO),
         total_trades: metrics.total_trades,
         objective_score: Decimal::ZERO,
@@ -627,7 +588,11 @@ mod tests {
             initial_equity: dec!(10000.0),
             total_return_pct: dec!(0.0),
             buy_and_hold_return_pct: dec!(0.0),
-            daily_closes: vec![],
+            closed_trades: vec![],
+            total_fees: dec!(0),
+            max_drawdown_pct: dec!(0),
+            daily_equity: vec![],
+            periods_per_year: 252.0,
             alpha: 0.0,
             beta: 1.0,
             benchmark_correlation: 0.0,

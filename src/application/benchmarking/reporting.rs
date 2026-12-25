@@ -15,7 +15,7 @@ pub struct BenchmarkReport {
     pub summary: BenchmarkSummary,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchmarkResultEntry {
     pub symbol: String,
     pub strategy: String,
@@ -23,9 +23,17 @@ pub struct BenchmarkResultEntry {
     pub return_pct: Decimal,
     pub buy_and_hold_pct: Decimal,
     pub net_profit: Decimal,
+    /// Realized trades: one per sell.
     pub trade_count: usize,
+    /// Executed orders, buys and sells.
+    pub fill_count: usize,
+    pub total_fees: Decimal,
+    /// Share of realized trades with a profit after fees (0 to 1).
     pub win_rate: f64,
+    /// Largest fall of equity at any bar close, open positions included, in percent.
     pub max_drawdown: f64,
+    /// Annualized Sharpe ratio of the daily equity curve.
+    pub sharpe_ratio: f64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -56,20 +64,7 @@ impl BenchmarkReporter {
         let report = BenchmarkReport {
             timestamp: Utc::now(),
             configuration: config_desc.to_string(),
-            results: results
-                .iter()
-                .map(|r| BenchmarkResultEntry {
-                    symbol: r.symbol.clone(),
-                    strategy: r.strategy.clone(),
-                    window: r.window.clone(),
-                    return_pct: r.return_pct,
-                    buy_and_hold_pct: r.buy_and_hold_pct,
-                    net_profit: r.net_profit,
-                    trade_count: r.trade_count,
-                    win_rate: r.win_rate,
-                    max_drawdown: r.max_drawdown,
-                })
-                .collect(),
+            results: results.to_vec(),
             summary,
         };
 
@@ -94,11 +89,11 @@ impl BenchmarkReporter {
             return;
         }
 
-        println!("\n{}", "=".repeat(120));
+        println!("\n{}", "=".repeat(150));
         println!("📊 BENCHMARK SUMMARY REPORT");
-        println!("{}", "=".repeat(120));
+        println!("{}", "=".repeat(150));
         println!(
-            "{:<10} | {:<16} | {:<15} | {:>9} | {:>9} | {:>10} | {:>6} | {:>8} | {:>8}",
+            "{:<10} | {:<16} | {:<15} | {:>9} | {:>9} | {:>10} | {:>6} | {:>6} | {:>9} | {:>8} | {:>8} | {:>6}",
             "Symbol",
             "Strategy",
             "Window",
@@ -106,10 +101,13 @@ impl BenchmarkReporter {
             "B&H%",
             "Net PnL",
             "Trades",
+            "Fills",
+            "Fees",
             "WinRate",
-            "DD%"
+            "DD%",
+            "Sharpe"
         );
-        println!("{}", "-".repeat(120));
+        println!("{}", "-".repeat(150));
 
         let mut warnings: Vec<String> = Vec::new();
 
@@ -127,7 +125,7 @@ impl BenchmarkReporter {
             };
 
             println!(
-                "{:<10} | {:<16} | {:<15} | {:>8.2}% | {:>8.2}% | ${:>9.2} | {:>6} | {:>7.1}% | {:>7.2}%{}",
+                "{:<10} | {:<16} | {:<15} | {:>8.2}% | {:>8.2}% | ${:>9.2} | {:>6} | {:>6} | ${:>8.2} | {:>7.1}% | {:>7.2}% | {:>6.2}{}",
                 res.symbol,
                 res.strategy,
                 res.window,
@@ -135,8 +133,11 @@ impl BenchmarkReporter {
                 res.buy_and_hold_pct,
                 res.net_profit,
                 res.trade_count,
+                res.fill_count,
+                res.total_fees,
                 res.win_rate * 100.0,
                 res.max_drawdown,
+                res.sharpe_ratio,
                 flag
             );
 
@@ -159,7 +160,7 @@ impl BenchmarkReporter {
                 ));
             }
         }
-        println!("{}", "=".repeat(120));
+        println!("{}", "=".repeat(150));
 
         if !warnings.is_empty() {
             println!("\n⚠️  WARNINGS — Potentially unrealistic results detected:");
@@ -229,52 +230,6 @@ impl BenchmarkReporter {
     }
 }
 
-/// Build equity curve from trades (FIFO) and compute max drawdown in percent.
-/// Uses running equity after each closed trade; drawdown = (peak - equity) / peak * 100.
-fn max_drawdown_from_trades(
-    initial_equity: rust_decimal::Decimal,
-    trades: &[crate::domain::trading::types::Order],
-) -> f64 {
-    use rust_decimal::prelude::ToPrimitive;
-    let init = initial_equity.to_f64().unwrap_or(100_000.0);
-    let mut equity_curve = vec![init];
-    let mut open_buys: Vec<(rust_decimal::Decimal, rust_decimal::Decimal)> = Vec::new();
-
-    for order in trades {
-        match order.side {
-            crate::domain::trading::types::OrderSide::Buy => {
-                open_buys.push((order.price, order.quantity));
-            }
-            crate::domain::trading::types::OrderSide::Sell => {
-                if let Some((entry_price, qty)) = open_buys.pop() {
-                    let prev = *equity_curve.last().unwrap_or(&0.0);
-                    let pnl = (order.price - entry_price) * qty;
-                    let pnl_f = pnl.to_f64().unwrap_or(0.0);
-                    equity_curve.push(prev + pnl_f);
-                }
-            }
-        }
-    }
-
-    if equity_curve.len() < 2 {
-        return 0.0;
-    }
-    let mut peak = equity_curve[0];
-    let mut max_dd_pct = 0.0f64;
-    for &eq in &equity_curve[1..] {
-        if eq > peak {
-            peak = eq;
-        }
-        if peak > 0.0 && eq < peak {
-            let dd_pct = ((peak - eq) / peak * 100.0).min(100.0);
-            if dd_pct > max_dd_pct {
-                max_dd_pct = dd_pct;
-            }
-        }
-    }
-    max_dd_pct.min(100.0)
-}
-
 // Data conversion helper
 pub fn convert_backtest_result(
     res: &BacktestResult,
@@ -284,9 +239,7 @@ pub fn convert_backtest_result(
 ) -> BenchmarkResultEntry {
     let net = res.final_equity - res.initial_equity;
 
-    let trades_count = res.trades.len();
-    let win_rate = calculate_win_rate(&res.trades);
-    let max_drawdown = max_drawdown_from_trades(res.initial_equity, &res.trades);
+    let metrics = res.metrics();
 
     BenchmarkResultEntry {
         symbol: symbol.to_string(),
@@ -295,45 +248,11 @@ pub fn convert_backtest_result(
         return_pct: res.total_return_pct,
         buy_and_hold_pct: res.buy_and_hold_return_pct,
         net_profit: net,
-        trade_count: trades_count,
-        win_rate,
-        max_drawdown,
-    }
-}
-
-fn calculate_win_rate(orders: &[crate::domain::trading::types::Order]) -> f64 {
-    let mut wins = 0;
-    let mut total = 0;
-
-    // This is a simplified pnl check based on closed trades
-    // Assuming FIFO matching like in the simulator
-
-    // Actually, BacktestResult.trades IS the list of filled orders.
-    // We need to pair them up.
-
-    let mut open_buys: Vec<(Decimal, Decimal)> = Vec::new(); // (price, qty)
-
-    for order in orders {
-        match order.side {
-            crate::domain::trading::types::OrderSide::Buy => {
-                open_buys.push((order.price, order.quantity));
-            }
-            crate::domain::trading::types::OrderSide::Sell => {
-                // Simplified matching: just take last buy (LIFO) or first (FIFO)
-                // Simulator uses FIFO usually.
-                if let Some((entry_price, _qty)) = open_buys.pop() {
-                    total += 1;
-                    if order.price > entry_price {
-                        wins += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    if total > 0 {
-        wins as f64 / total as f64
-    } else {
-        0.0
+        trade_count: res.closed_trades.len(),
+        fill_count: res.trades.len(),
+        total_fees: res.total_fees,
+        win_rate: metrics.win_rate / 100.0,
+        max_drawdown: res.max_drawdown_pct.to_f64().unwrap_or(0.0),
+        sharpe_ratio: metrics.sharpe_ratio,
     }
 }
