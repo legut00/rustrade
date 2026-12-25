@@ -147,6 +147,8 @@ Built with `egui` (Native) for low-latency performance, featuring a modular comp
 
 - **Simulator & Optimization**:
   - Detailed backtesting engine capable of replaying historical data (including specific crash scenarios) to verify strategy logic and metrics (Alpha, Beta, Sharpe, Calmar, Omega).
+  - **Execution and Accounting**: Bar-by-bar simulation with fills at the open of the next bar, percentage commissions and slippage. A ledger tracks cash, average cost and realized trades net of fees; drawdown and Sharpe come from an equity curve that includes open positions.
+  - **Experiment Registry**: Each benchmark run is recorded in `benchmark_results/experiments.jsonl` with parameters, costs, version and result.
   - **Multi-Asset Simulation**: Evaluates portfolios across multiple symbols chronologically, merging asset feeds and computing portfolio-level performance metrics based on dynamic equity curves.
   - **Walk-Forward Backtesting**: Train/test window splitting for out-of-sample Sharpe and overfitting detection. Includes advanced **Block Bootstrap Monte Carlo** sampling to preserve autocorrelation and volatility clustering for robust downside risk assessment.
   - **Parallel Execution**: Leverages `Rayon` for multi-threaded backtesting, delivering massive speedups on multi-core CPU architectures.

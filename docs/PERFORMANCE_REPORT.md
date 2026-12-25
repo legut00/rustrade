@@ -10,6 +10,10 @@ used with real money until the validation criteria below are met.
 > actual run, and have been removed. Only results produced by the benchmark binary
 > belong in this report.
 
+> **Not comparable with 0.99.34 or later**: the results below were produced with a
+> commission per share, fills at the signal price and a drawdown that ignored open
+> positions. Rerun them before drawing conclusions.
+
 ## Latest Recorded Run (2026-06-21)
 
 - **Command**: `benchmark run --strategy regimeadaptive --asset-class crypto --risk 5`

@@ -1,5 +1,29 @@
 # Rustrade - Historique des Versions
 
+## Version 0.99.34 - Backtest Measurement: Costs, Fills, Equity Curve & Experiment Registry (December 2026)
+
+Backtest results from earlier versions are **not comparable** with this one: they charged almost no commission on crypto, filled at the price that produced the signal and ignored open positions in the drawdown.
+
+### Backtest
+- **Costs**: The trade filters, the simulator, the simulated execution and the optimizers use one fee model, the one of the asset class (0.25% taker fee for crypto). Most of them used a commission per share, about $0.001 per bitcoin. `--fee-pct` is a fraction of the traded value and `--slippage-pct` is new.
+- **Fills**: The simulator runs bar by bar. Orders fill at the open of the bar after the signal, and orders reduced for lack of cash are recorded with the quantity filled. A proposal on the last bar is never filled.
+- **Accounting**: New `domain/performance/ledger.rs`. Each sell is paired with the average cost of the position, net of fees; before, only with the last buy. A run fails if the ledger and the execution service disagree on the cash.
+- **Metrics**: Drawdown is measured at every bar close with open positions included. Sharpe and Sortino use the daily equity curve, annualized with 365 days for crypto pairs and 252 for stocks.
+- **Benchmark Comparison**: Alpha and beta against SPY are measured between SPY trading days; for crypto they were always zero.
+- **Genetic Optimizer**: Fetches the requested timeframe instead of always one-minute bars.
+- **Parallel Runs**: `--parallel` starts with the same capital as a single run, applies `--risk`, and reports its results (they were discarded).
+- **Experiment Registry**: Every `benchmark` run is appended to `benchmark_results/experiments.jsonl` with its parameters, costs, version, commit and result. Fills, trades and daily equity go to `benchmark_results/experiments/<id>.json`. `variant` identifies equal configurations.
+
+### Live Trading and Backtest
+- **Protective Exits**: A trailing stop hit always proposes its market sell. Cooldown, expectancy, minimum hold time and the profitability filter no longer apply to it.
+- **Position Cap**: Sizing only fills the room left under `max_position_size_pct`, counting what is already held.
+- **Warmup**: Uses bars of the same size as the candles the analyst receives, and no longer feeds the first candle twice.
+- **Volatility**: Realized volatility is annualized with the candle size.
+- **Timestamps**: Milliseconds everywhere. The candle-based regime lookback covered 43 minutes instead of 30 days, bearish news sells were stamped in seconds, and the SNN strategy read one-minute candles as 15-minute bars.
+
+### Known Limitation
+- **Live Candle Size**: The live analyst only receives one-minute candles; `PRIMARY_TIMEFRAME` is not used by it. A backtest with `--timeframe 15Min` does not represent what the live bot would do.
+
 ## Version 0.99.33 - P2 Maintainability: Executor & Risk Manager Split (October 2026)
 
 ### Refactoring (no behavior change)
