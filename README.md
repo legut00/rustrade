@@ -135,6 +135,12 @@ cargo run --bin rustrade
 # Backtest a strategy
 cargo run --release --bin benchmark -- run --symbols NVDA --start 2023-01-01 --end 2023-12-31 --strategy smc
 
+# Import public history, check it, and backtest with Binance signals and Alpaca prices
+cargo run --release --bin market_data -- import --source binance --from 2017-08 --to 2025-12
+cargo run --release --bin market_data -- import --source alpaca --from 2021-01 --to 2025-12
+cargo run --release --bin market_data -- check
+cargo run --release --bin benchmark -- run --symbols BTC/USD --asset-class crypto --timeframe 1Hour --start 2024-01-01 --end 2024-12-31 --signal-source binance --execution-source alpaca
+
 # Parallel Mass Backtest
 cargo run --release --bin benchmark -- run --symbols AAPL,TSLA,NVDA,MSFT --start 2024-01-01 --end 2024-03-31 --parallel
 

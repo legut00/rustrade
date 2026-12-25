@@ -1,5 +1,23 @@
 # Rustrade - Historique des Versions
 
+## Version 0.99.35 - Point-in-Time Data, Separate Signal & Execution Prices (December 2026)
+
+### Historical Data
+- **New Binary**: `market_data import` stores candles in `data/market_history.db`, a file separate from the database of the bot. Each candle keeps its source, its opening time and the time at which it was known (`available_at`, its close).
+- **Binance Archives**: Monthly public files, each one checked against its published SHA-256. Timestamps in milliseconds and microseconds (since 2025) are both read. Candles that do not open on the grid (81 of 15 minutes after the outage of February 2018) are left out and counted. Any other inconsistency is an error.
+- **No Rewrites**: A source that changes a stored candle is an error, and nothing is imported.
+- **Quality Gate**: `market_data check` reports missing candles and the difference between closes of both sources, and fails with 0.5% or more missing or a daily 95th percentile of 0.30% or more.
+- **Order Books**: `market_data record-book` stores public Alpaca order books, and `book-report` summarizes the spread and the cost of market orders. No order is sent and no account is needed.
+
+### Backtest
+- **Point-in-Time**: The simulator delivers each candle to the analyst only when it had closed, and the candle repository and market data service it uses return nothing later than the clock of the backtest. Results do not change.
+- **Two Price Sources**: `--signal-source` and `--execution-source` (`alpaca` or `binance`). Orders fill, and positions are valued, at the prices of the execution source. A buy is discarded when both closes differ more than 0.50% or the venue lacks that candle; sells are never discarded. The experiment registry stores both sources and the count of disagreements.
+
+### Fixes
+- **Training Labels**: The horizons of 60, 300 and 900 were compared with milliseconds, so the 1, 5 and 15 minute returns were all the return of the next candle, and candles of different symbols were mixed. Labels are now empty when there is no price at their horizon, instead of zero or a later price. Files collected before this version are not valid for training.
+- **Data Collection is Opt-In**: It was enabled by default outside the environment configuration, so the test suite and `benchmark --params-file` appended synthetic rows to `data/ml/training_data.csv`.
+- **History Downloads**: `benchmark` and `train_gen` no longer open a live connection to Alpaca, which could compete with the one of the bot.
+
 ## Version 0.99.34 - Backtest Measurement: Costs, Fills, Equity Curve & Experiment Registry (December 2026)
 
 Backtest results from earlier versions are **not comparable** with this one: they charged almost no commission on crypto, filled at the price that produced the signal and ignored open positions in the drawdown.
