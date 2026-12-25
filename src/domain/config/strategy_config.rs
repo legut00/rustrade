@@ -256,7 +256,7 @@ impl Default for StrategyConfig {
                 Timeframe::OneHour,
             ],
             trend_timeframe: Timeframe::OneHour,
-            enable_ml_data_collection: true,
+            enable_ml_data_collection: false, // opt-in: it appends to data/ml
             risk_appetite_score: None,
             snn_activation_threshold: dec!(0.8),
             snn_encoder_threshold: dec!(0.01),

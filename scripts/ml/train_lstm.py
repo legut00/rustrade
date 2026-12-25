@@ -57,6 +57,9 @@ def train(args):
     # For now, we assume features coming from Rust are already somewhat normalized (RSI 0-100, etc) 
     # OR we use a Batch Norm layer in the model. Let's use BatchNorm for simplicity in deployment.
     
+    # The collector leaves a label empty when there was no price at its horizon.
+    df = df.dropna(subset=[target_col])
+    
     data = df[feature_cols + [target_col]].values.astype(np.float32)
     
     seq_length = args.seq_len
