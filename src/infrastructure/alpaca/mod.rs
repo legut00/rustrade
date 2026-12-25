@@ -1,6 +1,7 @@
 pub mod common;
 pub mod execution;
 pub mod market_data;
+pub mod order_book;
 pub mod trading_stream;
 pub mod websocket;
 

@@ -163,24 +163,37 @@ impl AlpacaWebSocketManager {
         ws_url: String,
         spread_cache: Arc<SpreadCache>,
     ) -> Self {
+        let (manager, command_rx) = Self::build(api_key, api_secret, ws_url, spread_cache);
+        manager.spawn_connection_task(command_rx);
+        manager
+    }
+
+    /// Create a manager that never connects, for downloading history. Subscribing fails.
+    /// An account has a limited number of live connections, and the bot may need them.
+    pub fn offline(spread_cache: Arc<SpreadCache>) -> Self {
+        Self::build(String::new(), String::new(), String::new(), spread_cache).0
+    }
+
+    fn build(
+        api_key: String,
+        api_secret: String,
+        ws_url: String,
+        spread_cache: Arc<SpreadCache>,
+    ) -> (Self, mpsc::Receiver<SubscriptionCommand>) {
         let (event_tx, _) = broadcast::channel(1000);
         let (command_tx, command_rx) = mpsc::channel(10);
 
         let manager = Self {
-            ws_url: ws_url.clone(),
-            api_key: api_key.clone(),
-            api_secret: api_secret.clone(),
-            event_tx: event_tx.clone(),
+            ws_url,
+            api_key,
+            api_secret,
+            event_tx,
             subscribed_symbols: Arc::new(RwLock::new(Vec::new())),
             command_tx,
             state: Arc::new(RwLock::new(ConnectionState::Disconnected)),
-            spread_cache, // NEW
+            spread_cache,
         };
-
-        // Spawn background task
-        manager.spawn_connection_task(command_rx);
-
-        manager
+        (manager, command_rx)
     }
 
     /// Subscribe to market events (creates a new receiver from broadcast channel)
@@ -521,5 +534,23 @@ impl Drop for AlpacaWebSocketManager {
     fn drop(&mut self) {
         // Send shutdown command (best effort)
         let _ = self.command_tx.try_send(SubscriptionCommand::Shutdown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_offline_manager_rejects_subscriptions() {
+        let manager = AlpacaWebSocketManager::offline(Arc::new(SpreadCache::new()));
+        let result = manager
+            .update_subscription(vec!["BTC/USD".to_string()])
+            .await;
+        assert!(result.is_err());
+        assert!(matches!(
+            manager.get_state().await,
+            ConnectionState::Disconnected
+        ));
     }
 }

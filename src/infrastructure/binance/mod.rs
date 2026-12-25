@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod common;
 pub mod execution;
 pub mod market_data;

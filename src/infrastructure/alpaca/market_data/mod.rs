@@ -5,7 +5,7 @@ use crate::infrastructure::alpaca::common::AlpacaBar;
 use crate::infrastructure::alpaca::websocket::AlpacaWebSocketManager;
 use crate::infrastructure::core::circuit_breaker::CircuitBreaker;
 use crate::infrastructure::core::http_client_factory::HttpClientFactory;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reqwest_middleware::ClientWithMiddleware;
@@ -63,6 +63,27 @@ impl AlpacaMarketDataService {
             .build()
     }
 
+    /// Service for downloading history outside the bot, with the credentials of the
+    /// environment and without live connection, filters or cache.
+    pub fn for_research(asset_class: AssetClass) -> Result<Self> {
+        let required =
+            |name: &str| std::env::var(name).with_context(|| format!("{name} must be set"));
+        let or_default =
+            |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_string());
+        Ok(Self::builder()
+            .api_key(required("ALPACA_API_KEY")?)
+            .api_secret(required("ALPACA_SECRET_KEY")?)
+            .data_base_url(or_default("ALPACA_DATA_URL", "https://data.alpaca.markets"))
+            .api_base_url(or_default(
+                "ALPACA_BASE_URL",
+                "https://paper-api.alpaca.markets",
+            ))
+            .history_only()
+            .min_volume_threshold(0.0)
+            .asset_class(asset_class)
+            .build())
+    }
+
     pub fn builder() -> AlpacaMarketDataServiceBuilder {
         AlpacaMarketDataServiceBuilder::default()
     }
@@ -84,6 +105,7 @@ pub struct AlpacaMarketDataServiceBuilder {
     min_volume_threshold: Option<f64>,
     asset_class: Option<AssetClass>,
     candle_repository: Option<Option<Arc<dyn crate::domain::repositories::CandleRepository>>>,
+    history_only: bool,
 }
 
 impl AlpacaMarketDataServiceBuilder {
@@ -117,6 +139,12 @@ impl AlpacaMarketDataServiceBuilder {
         self
     }
 
+    /// Do not open the live connection. Subscriptions fail.
+    pub fn history_only(mut self) -> Self {
+        self.history_only = true;
+        self
+    }
+
     pub fn asset_class(mut self, asset_class: AssetClass) -> Self {
         self.asset_class = Some(asset_class);
         self
@@ -133,7 +161,6 @@ impl AlpacaMarketDataServiceBuilder {
     pub fn build(self) -> AlpacaMarketDataService {
         let api_key = self.api_key.expect("api_key is required");
         let api_secret = self.api_secret.expect("api_secret is required");
-        let ws_url = self.ws_url.expect("ws_url is required");
         let data_base_url = self.data_base_url.expect("data_base_url is required");
         let api_base_url = self.api_base_url.expect("api_base_url is required");
         let min_volume_threshold = self.min_volume_threshold.unwrap_or(100000.0);
@@ -143,12 +170,16 @@ impl AlpacaMarketDataServiceBuilder {
         let client = HttpClientFactory::create_client();
         let spread_cache =
             Arc::new(crate::application::market_data::spread_cache::SpreadCache::new());
-        let ws_manager = Arc::new(AlpacaWebSocketManager::new(
-            api_key.clone(),
-            api_secret.clone(),
-            ws_url,
-            spread_cache.clone(),
-        ));
+        let ws_manager = Arc::new(if self.history_only {
+            AlpacaWebSocketManager::offline(spread_cache.clone())
+        } else {
+            AlpacaWebSocketManager::new(
+                api_key.clone(),
+                api_secret.clone(),
+                self.ws_url.expect("ws_url is required"),
+                spread_cache.clone(),
+            )
+        });
 
         let circuit_breaker = Arc::new(CircuitBreaker::new(
             "AlpacaMarketData",
