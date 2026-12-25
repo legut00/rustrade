@@ -48,6 +48,25 @@ impl BenchmarkEngine {
         }
     }
 
+    /// Base configuration with the given strategy and, when present, risk score applied.
+    pub fn config_for(&self, strategy: StrategyMode, risk_score: Option<u8>) -> AnalystConfig {
+        let mut app_config = self.base_config.clone();
+        app_config.strategy.strategy_mode = strategy;
+        if risk_score.is_some() {
+            app_config.strategy.risk_appetite_score = risk_score;
+        }
+        let appetite = app_config
+            .strategy
+            .risk_appetite_score
+            .and_then(|score| RiskAppetite::new(score).ok());
+
+        let mut config: AnalystConfig = app_config.into();
+        if let Some(appetite) = appetite {
+            config.apply_risk_appetite(&appetite);
+        }
+        config
+    }
+
     pub async fn run_single(
         &self,
         symbol: &str,
@@ -57,22 +76,7 @@ impl BenchmarkEngine {
         risk_score: Option<u8>,
         timeframe: &str,
     ) -> anyhow::Result<BacktestResult> {
-        let mut app_config = self.base_config.clone();
-        app_config.strategy.strategy_mode = strategy;
-
-        if let Some(score) = risk_score {
-            app_config.strategy.risk_appetite_score = Some(score);
-        }
-
-        let mut config: AnalystConfig = app_config.clone().into();
-
-        // Ensure risk appetite is applied if present
-        if let Some(score) = app_config.strategy.risk_appetite_score
-            && let Ok(appetite) = RiskAppetite::new(score)
-        {
-            config.apply_risk_appetite(&appetite);
-        }
-
+        let config = self.config_for(strategy, risk_score);
         self.execute_simulation(symbol, start, end, config, timeframe)
             .await
     }
@@ -100,20 +104,7 @@ impl BenchmarkEngine {
         risk_score: Option<u8>,
         timeframe: &str,
     ) -> anyhow::Result<BacktestResult> {
-        let mut app_config = self.base_config.clone();
-        app_config.strategy.strategy_mode = strategy;
-
-        if let Some(score) = risk_score {
-            app_config.strategy.risk_appetite_score = Some(score);
-        }
-
-        let mut config: AnalystConfig = app_config.clone().into();
-
-        if let Some(score) = app_config.strategy.risk_appetite_score
-            && let Ok(appetite) = RiskAppetite::new(score)
-        {
-            config.apply_risk_appetite(&appetite);
-        }
+        let config = self.config_for(strategy, risk_score);
 
         self.execute_simulation_multi(&symbols, start, end, config, timeframe)
             .await
@@ -124,13 +115,9 @@ impl BenchmarkEngine {
         symbols: Vec<String>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-        strategy: StrategyMode,
+        config: AnalystConfig,
         timeframe: &str,
     ) -> Vec<crate::application::optimization::parallel_benchmark::BatchBacktestResult> {
-        let mut app_config = self.base_config.clone();
-        app_config.strategy.strategy_mode = strategy;
-        let config: AnalystConfig = app_config.into();
-
         let runner = ParallelBenchmarkRunner::new(self.market_service.clone(), config);
         runner
             .run_parallel(symbols, start, end, timeframe.to_string())
@@ -196,17 +183,7 @@ impl BenchmarkEngine {
             );
         }
 
-        let mut app_config = self.base_config.clone();
-        app_config.strategy.strategy_mode = strategy;
-        if let Some(score) = risk_score {
-            app_config.strategy.risk_appetite_score = Some(score);
-        }
-        let mut config: AnalystConfig = app_config.clone().into();
-        if let Some(score) = app_config.strategy.risk_appetite_score
-            && let Ok(appetite) = RiskAppetite::new(score)
-        {
-            config.apply_risk_appetite(&appetite);
-        }
+        let config = self.config_for(strategy, risk_score);
 
         let mut results = Vec::with_capacity(num_folds as usize);
         for i in 0..num_folds {

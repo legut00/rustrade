@@ -89,13 +89,56 @@ fn parse_periods(s: &str, is_crypto: bool) -> anyhow::Result<Vec<PeriodWindow>> 
     }
     Ok(out)
 }
-use rustrade::application::benchmarking::reporting::{BenchmarkReporter, convert_backtest_result};
+use rustrade::application::benchmarking::experiments::{ExperimentRegistry, ExperimentSpec};
+use rustrade::application::benchmarking::reporting::{
+    BenchmarkReporter, BenchmarkResultEntry, convert_backtest_result,
+};
 use rustrade::application::optimization::optimizer::OptimizationResult;
+use rustrade::application::optimization::simulator::BacktestResult;
 use rustrade::config::StrategyMode;
 use rustrade::domain::risk::optimal_parameters::{AssetType, OptimalParameters};
 use rustrade::domain::risk::risk_appetite::RiskAppetite;
 use rustrade::infrastructure::optimal_parameters_persistence::OptimalParametersPersistence;
 use std::str::FromStr;
+
+const OUTPUT_DIR: &str = "benchmark_results";
+
+/// Registers a finished backtest and turns it into a report line.
+struct Recorder {
+    registry: ExperimentRegistry,
+    timeframe: String,
+}
+
+impl Recorder {
+    fn new(timeframe: &str) -> Self {
+        Self {
+            registry: ExperimentRegistry::new(OUTPUT_DIR),
+            timeframe: timeframe.to_string(),
+        }
+    }
+
+    fn record(
+        &self,
+        result: &BacktestResult,
+        config: &AnalystConfig,
+        (symbol, strategy): (&str, &str),
+        (window, start, end): (&str, DateTime<Utc>, DateTime<Utc>),
+    ) -> anyhow::Result<BenchmarkResultEntry> {
+        let record = self.registry.record(
+            ExperimentSpec {
+                symbol: symbol.to_string(),
+                strategy: strategy.to_string(),
+                timeframe: self.timeframe.clone(),
+                start,
+                end,
+            },
+            config,
+            result,
+        )?;
+        println!("🧪 Experiment {} (variant {})", record.id, record.variant);
+        Ok(convert_backtest_result(result, symbol, strategy, window))
+    }
+}
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
@@ -245,7 +288,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::subscriber::set_global_default(subscriber).ok();
 
     let cli = Cli::parse();
-    let reporter = BenchmarkReporter::new("benchmark_results");
+    let reporter = BenchmarkReporter::new(OUTPUT_DIR);
 
     match cli.command {
         Commands::Run(args) => {
@@ -283,6 +326,7 @@ async fn main() -> anyhow::Result<()> {
                 .base_config
                 .create_fee_model_with(fee_pct, slippage_pct);
             println!("Costs: {}", fee_model.description());
+            let recorder = Recorder::new(&timeframe);
 
             let mut symbol_list: Vec<String> =
                 symbols.split(',').map(|s| s.trim().to_string()).collect();
@@ -379,12 +423,12 @@ async fn main() -> anyhow::Result<()> {
                                     .await
                                 {
                                     Ok(res) => {
-                                        results.push(convert_backtest_result(
+                                        results.push(recorder.record(
                                             &res,
-                                            sym,
-                                            &strategy_label,
-                                            period_label,
-                                        ));
+                                            &config,
+                                            (sym, &strategy_label),
+                                            (period_label, *start_p, *end_p),
+                                        )?);
                                     }
                                     Err(e) => {
                                         println!("❌ Error for {} ({}): {}", sym, period_label, e);
@@ -506,12 +550,12 @@ async fn main() -> anyhow::Result<()> {
                                     .await
                                 {
                                     Ok(res) => {
-                                        results.push(convert_backtest_result(
+                                        results.push(recorder.record(
                                             &res,
-                                            sym,
-                                            &strategy_label,
-                                            period_label,
-                                        ));
+                                            &config,
+                                            (sym, &strategy_label),
+                                            (period_label, *start_p, *end_p),
+                                        )?);
                                     }
                                     Err(e) => {
                                         println!("❌ Error for {} ({}): {}", sym, period_label, e);
@@ -538,72 +582,82 @@ async fn main() -> anyhow::Result<()> {
                 println!("Risk level(s): {:?}", run_risk_list);
                 println!("{}", "=".repeat(80));
 
-                if parallel && symbol_list.len() > 1 && run_risk_list.len() == 1 {
-                    let batch_results = engine
-                        .run_parallel(symbol_list, start_dt, end_dt, strat_mode, &timeframe)
-                        .await;
-                    for _batch_res in batch_results {
-                        // ...
+                for risk_score in &run_risk_list {
+                    let strategy_label = format!("{:?} Risk-{}", strat_mode, risk_score);
+
+                    // Apply SNN overrides if provided
+                    let mut app_config = engine.base_config.clone();
+                    app_config.strategy.strategy_mode = strat_mode;
+                    if let Some(d) = snn_threshold.and_then(Decimal::from_f64) {
+                        app_config.strategy.snn_activation_threshold = d;
                     }
-                } else {
-                    for risk_score in &run_risk_list {
-                        let strategy_label = format!("{:?} Risk-{}", strat_mode, risk_score);
+                    if let Some(d) = snn_encoder_threshold.and_then(Decimal::from_f64) {
+                        app_config.strategy.snn_encoder_threshold = d;
+                    }
+                    if std::env::var("ENSEMBLE_INCLUDE_SNN").unwrap_or_default() == "true" {
+                        app_config.strategy.ensemble_include_snn = true;
+                    }
+                    if let Some(score) = risk_score.to_owned().into() {
+                        app_config.strategy.risk_appetite_score = Some(score);
+                    }
 
-                        // Apply SNN overrides if provided
-                        let mut app_config = engine.base_config.clone();
-                        app_config.strategy.strategy_mode = strat_mode;
-                        if let Some(d) = snn_threshold.and_then(Decimal::from_f64) {
-                            app_config.strategy.snn_activation_threshold = d;
-                        }
-                        if let Some(d) = snn_encoder_threshold.and_then(Decimal::from_f64) {
-                            app_config.strategy.snn_encoder_threshold = d;
-                        }
-                        if std::env::var("ENSEMBLE_INCLUDE_SNN").unwrap_or_default() == "true" {
-                            app_config.strategy.ensemble_include_snn = true;
-                        }
-                        if let Some(score) = risk_score.to_owned().into() {
-                            app_config.strategy.risk_appetite_score = Some(score);
-                        }
+                    let mut config: AnalystConfig = app_config.clone().into();
 
-                        let mut config: AnalystConfig = app_config.clone().into();
+                    if let Ok(appetite) = RiskAppetite::new(*risk_score) {
+                        config.apply_risk_appetite(&appetite);
+                    }
 
-                        if let Ok(appetite) = RiskAppetite::new(*risk_score) {
-                            config.apply_risk_appetite(&appetite);
-                        }
+                    // Apply Overrides AFTER risk appetite to ensure they persist
+                    if let Some(m) = atr_multiplier {
+                        config.strategy.trailing_stop_atr_multiplier =
+                            Decimal::from_f64(m).context("invalid atr_multiplier float")?;
+                    }
+                    if let Some(tp) = take_profit_pct {
+                        config.strategy.take_profit_pct =
+                            Decimal::from_f64(tp).context("invalid take_profit_pct float")?;
+                    }
+                    config.fee_model = fee_model.clone();
 
-                        // Apply Overrides AFTER risk appetite to ensure they persist
-                        if let Some(m) = atr_multiplier {
-                            config.strategy.trailing_stop_atr_multiplier =
-                                Decimal::from_f64(m).context("invalid atr_multiplier float")?;
-                        }
-                        if let Some(tp) = take_profit_pct {
-                            config.strategy.take_profit_pct =
-                                Decimal::from_f64(tp).context("invalid take_profit_pct float")?;
-                        }
-                        config.fee_model = fee_model.clone();
-
-                        for sym in &symbol_list {
-                            match engine
-                                .run_single_with_config(
-                                    sym,
+                    let runs: Vec<(String, anyhow::Result<BacktestResult>)> =
+                        if parallel && symbol_list.len() > 1 {
+                            engine
+                                .run_parallel(
+                                    symbol_list.clone(),
                                     start_dt,
                                     end_dt,
                                     config.clone(),
                                     &timeframe,
                                 )
                                 .await
-                            {
-                                Ok(res) => {
-                                    results.push(convert_backtest_result(
-                                        &res,
+                                .into_iter()
+                                .map(|run| (run.symbol, run.result.map_err(anyhow::Error::msg)))
+                                .collect()
+                        } else {
+                            let mut runs = Vec::new();
+                            for sym in &symbol_list {
+                                let run = engine
+                                    .run_single_with_config(
                                         sym,
-                                        &strategy_label,
-                                        &period_label,
-                                    ));
-                                }
-                                Err(e) => {
-                                    println!("❌ Error for {} (Risk-{}): {}", sym, risk_score, e)
-                                }
+                                        start_dt,
+                                        end_dt,
+                                        config.clone(),
+                                        &timeframe,
+                                    )
+                                    .await;
+                                runs.push((sym.clone(), run));
+                            }
+                            runs
+                        };
+                    for (sym, run) in runs {
+                        match run {
+                            Ok(res) => results.push(recorder.record(
+                                &res,
+                                &config,
+                                (&sym, &strategy_label),
+                                (&period_label, start_dt, end_dt),
+                            )?),
+                            Err(e) => {
+                                println!("❌ Error for {} (Risk-{}): {}", sym, risk_score, e)
                             }
                         }
                     }
@@ -620,6 +674,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Matrix { symbol: _ } => {
             println!("🔬 RUNNING EXPANDED MATRIX BENCHMARK");
             let engine = create_benchmark_engine("stock").await?;
+            let recorder = Recorder::new("1Min");
 
             // Define Symbols
             let symbols = vec!["TSLA", "NVDA", "AAPL", "AMD", "MSFT"];
@@ -664,22 +719,25 @@ async fn main() -> anyhow::Result<()> {
                     for strat in &strategies {
                         for risk in &risks {
                             print!("    👉 {:?}... ", strat);
+                            let config = engine.config_for(*strat, Some(*risk));
                             match engine
-                                .run_single(symbol, *start, *end, *strat, Some(*risk), "1Min")
+                                .run_single_with_config(
+                                    symbol,
+                                    *start,
+                                    *end,
+                                    config.clone(),
+                                    "1Min",
+                                )
                                 .await
                             {
                                 Ok(res) => {
-                                    use rust_decimal::prelude::ToPrimitive;
-                                    let ret_pct =
-                                        res.total_return_pct.to_f64().unwrap_or(0.0) * 100.0;
-                                    println!("Done. {:.2}%", ret_pct);
-
-                                    let entry = convert_backtest_result(
+                                    let entry = recorder.record(
                                         &res,
-                                        symbol,
-                                        &format!("{:?}", strat),
-                                        period_name,
-                                    );
+                                        &config,
+                                        (symbol, &format!("{:?} Risk-{}", strat, risk)),
+                                        (period_name, *start, *end),
+                                    )?;
+                                    println!("Done. {:.2}%", entry.return_pct.round_dp(2));
                                     results.push(entry);
                                 }
                                 Err(e) => println!("Error: {}", e),
@@ -694,6 +752,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Verify => {
             println!("✅ RUNNING VERIFICATION SUITE");
             let engine = create_benchmark_engine("stock").await?;
+            let recorder = Recorder::new("1Min");
             let start = Utc.with_ymd_and_hms(2024, 1, 1, 14, 30, 0).unwrap();
             let end = Utc.with_ymd_and_hms(2024, 6, 30, 21, 0, 0).unwrap();
             let symbol = "NVDA";
@@ -705,13 +764,17 @@ async fn main() -> anyhow::Result<()> {
 
             let mut results = Vec::new();
             for (strat, risk, label) in scenarios {
+                let config = engine.config_for(strat, Some(risk));
                 match engine
-                    .run_single(symbol, start, end, strat, Some(risk), "1Min")
+                    .run_single_with_config(symbol, start, end, config.clone(), "1Min")
                     .await
                 {
-                    Ok(res) => {
-                        results.push(convert_backtest_result(&res, symbol, label, "2024 H1"));
-                    }
+                    Ok(res) => results.push(recorder.record(
+                        &res,
+                        &config,
+                        (symbol, label),
+                        ("2024 H1", start, end),
+                    )?),
                     Err(e) => println!("Error: {}", e),
                 }
             }
