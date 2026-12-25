@@ -161,7 +161,7 @@ impl SignalProcessor {
             target_volatility: dec!(0.15), // 15% target if enabled
         };
 
-        self.sizing_engine.calculate_quantity_with_slippage(
+        let quantity = self.sizing_engine.calculate_quantity_with_slippage(
             &sizing_config,
             total_equity,
             price,
@@ -171,6 +171,18 @@ impl SignalProcessor {
             None, // Halt level can be wired from risk state when available
             None, // Regime can be wired from candle pipeline / regime detector when available
             Some(available_cash), // Cap by available cash
+        );
+
+        let held = portfolio
+            .positions
+            .get(symbol)
+            .map_or(Decimal::ZERO, |position| position.quantity);
+        crate::application::risk_management::sizing_engine::cap_to_position_room(
+            quantity,
+            held,
+            price,
+            total_equity,
+            config.risk.max_position_size_pct,
         )
     }
 
@@ -429,5 +441,56 @@ mod tests {
             filtered.map(|s| s.side),
             Some(crate::domain::trading::types::OrderSide::Sell)
         );
+    }
+
+    async fn proposed_buy(held_quantity: Decimal, cash: Decimal) -> Option<TradeProposal> {
+        use crate::domain::trading::portfolio::{Portfolio, Position};
+        use crate::infrastructure::mock::MockExecutionService;
+
+        let mut portfolio = Portfolio::new();
+        portfolio.cash = cash;
+        portfolio.positions.insert(
+            "BTC/USD".to_string(),
+            Position {
+                symbol: "BTC/USD".to_string(),
+                quantity: held_quantity,
+                average_price: dec!(100),
+            },
+        );
+        let execution: Arc<dyn ExecutionService> = Arc::new(MockExecutionService::new(Arc::new(
+            tokio::sync::RwLock::new(portfolio),
+        )));
+        let sizing_engine = Arc::new(
+            crate::application::risk_management::sizing_engine::SizingEngine::new(Arc::new(
+                crate::application::market_data::spread_cache::SpreadCache::new(),
+            )),
+        );
+        let mut config = super::super::analyst::AnalystConfig::default();
+        config.risk.risk_per_trade_percent = dec!(0.20);
+        config.risk.max_positions = 0;
+        config.risk.max_position_size_pct = dec!(0.50);
+
+        SignalProcessor::new(sizing_engine)
+            .build_proposal(
+                &config,
+                &execution,
+                "BTC/USD".to_string(),
+                crate::application::strategies::Signal::buy("Test".to_string()),
+                dec!(100),
+                0,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn buy_size_only_fills_the_room_left_under_the_position_cap() {
+        // Equity 10,000; cap 50% = 5,000; already holding 4,000: only 1,000 (10 units) left.
+        let proposal = proposed_buy(dec!(40), dec!(6000)).await.unwrap();
+        assert_eq!(proposal.quantity, dec!(10));
+    }
+
+    #[tokio::test]
+    async fn no_buy_is_proposed_once_the_position_cap_is_reached() {
+        assert!(proposed_buy(dec!(50), dec!(5000)).await.is_none());
     }
 }

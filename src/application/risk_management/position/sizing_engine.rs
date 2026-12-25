@@ -317,6 +317,26 @@ impl SizingEngine {
     }
 }
 
+/// Limit a buy so that the whole position, including what is already held, stays within
+/// `max_position_size_pct` of equity. A non-positive limit means no cap.
+pub fn cap_to_position_room(
+    quantity: Decimal,
+    held_quantity: Decimal,
+    price: Decimal,
+    total_equity: Decimal,
+    max_position_size_pct: Decimal,
+) -> Decimal {
+    if max_position_size_pct <= Decimal::ZERO {
+        return quantity;
+    }
+    let room = (total_equity * max_position_size_pct)
+        .checked_div(price)
+        .map_or(Decimal::ZERO, |max_quantity| max_quantity - held_quantity)
+        .max(Decimal::ZERO)
+        .round_dp_with_strategy(4, rust_decimal::RoundingStrategy::ToZero);
+    quantity.min(room)
+}
+
 fn apply_halt_multiplier(qty: Decimal, halt_level: Option<HaltLevel>) -> Decimal {
     halt_level
         .map(|l| {
