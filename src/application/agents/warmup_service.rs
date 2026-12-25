@@ -1,6 +1,7 @@
 use crate::application::strategies::{StrategyFactory, TradingStrategy};
 use crate::application::trading::symbol_context::SymbolContext;
 use crate::domain::market::market_regime::MarketRegime;
+use crate::domain::market::timeframe::Timeframe;
 use crate::domain::ports::MarketDataService;
 use crate::domain::repositories::StrategyRepository;
 use crate::domain::trading::types::Candle;
@@ -22,6 +23,16 @@ pub struct WarmupService {
     market_service: Arc<dyn MarketDataService>,
     strategy_repository: Option<Arc<dyn StrategyRepository>>,
     ui_candle_tx: Option<broadcast::Sender<Candle>>,
+}
+
+/// Calendar time that contains `required_bars` bars of `timeframe`, with a margin for
+/// weekends and holidays. Crypto pairs trade all day, stocks about 390 minutes.
+fn warmup_lookback(symbol: &str, required_bars: usize, timeframe: Timeframe) -> chrono::Duration {
+    let session_minutes = if symbol.contains('/') { 1440 } else { 390 };
+    let bars_per_day = (session_minutes / timeframe.to_minutes()).max(1);
+    let trading_days = required_bars.div_ceil(bars_per_day);
+    let calendar_days = (trading_days * 7).div_ceil(5) + 3;
+    chrono::Duration::days(i64::try_from(calendar_days).unwrap_or(i64::MAX / 86_400_000))
 }
 
 impl WarmupService {
@@ -112,19 +123,18 @@ impl WarmupService {
             symbol, required_bars, max_period, end
         );
 
-        // Assuming 1-minute bars.
-        // Market is open 6.5h a day ~ 390mins.
-        // 2000 bars is ~5.1 trading days.
-        // We fetch enough calendar days back to cover weekends/holidays
-        let days_back = (required_bars / 300) + 3;
-        let start = end - chrono::Duration::days(days_back as i64);
+        // Warm up on candles of the same size as the ones the context will receive.
+        let timeframe = context.candle_timeframe();
+        let start = end - warmup_lookback(symbol, required_bars, timeframe);
 
         match self
             .market_service
-            .get_historical_bars(symbol, start, end, "1Min")
+            .get_historical_bars(symbol, start, end, timeframe.to_alpaca_string())
             .await
         {
-            Ok(bars) => {
+            Ok(mut bars) => {
+                // The candle opening at `end` is the first one fed to the context.
+                bars.retain(|bar| bar.timestamp < end.timestamp_millis());
                 let bars_count = bars.len();
                 info!(
                     "WarmupService: Fetched {} historical bars for {}",
@@ -317,5 +327,86 @@ mod tests {
         // After warmup, should be marked as succeeded (even with mock data)
         // Note: MockMarketDataService returns empty bars, so warmup_succeeded stays false
         // This is expected behavior for degraded mode
+    }
+
+    /// Serves bars at the requested timeframe and records every request.
+    struct TimeframeRecorder(std::sync::Mutex<Vec<(String, i64)>>);
+
+    #[async_trait::async_trait]
+    impl MarketDataService for TimeframeRecorder {
+        async fn subscribe(
+            &self,
+            _: Vec<String>,
+        ) -> anyhow::Result<tokio::sync::mpsc::Receiver<crate::domain::trading::types::MarketEvent>>
+        {
+            Ok(tokio::sync::mpsc::channel(1).1)
+        }
+        async fn get_top_movers(&self) -> anyhow::Result<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn get_tradable_assets(&self) -> anyhow::Result<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn get_prices(
+            &self,
+            _: Vec<String>,
+        ) -> anyhow::Result<std::collections::HashMap<String, Decimal>> {
+            Ok(Default::default())
+        }
+        async fn get_historical_bars(
+            &self,
+            symbol: &str,
+            start: chrono::DateTime<chrono::Utc>,
+            end: chrono::DateTime<chrono::Utc>,
+            timeframe: &str,
+        ) -> anyhow::Result<Vec<Candle>> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((timeframe.to_string(), (end - start).num_minutes()));
+            // Inclusive end, like the real API: the last bar opens exactly at `end`.
+            Ok((0..=20)
+                .map(|i| Candle {
+                    symbol: symbol.to_string(),
+                    open: Decimal::ONE_HUNDRED,
+                    high: Decimal::ONE_HUNDRED,
+                    low: Decimal::ONE_HUNDRED,
+                    close: Decimal::ONE_HUNDRED,
+                    volume: Decimal::ONE,
+                    timestamp: end.timestamp_millis() - (20 - i) * 15 * 60_000,
+                })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn warmup_uses_the_timeframe_of_the_candles_the_context_receives() {
+        let market = Arc::new(TimeframeRecorder(std::sync::Mutex::new(vec![])));
+        let service = WarmupService::new(market.clone(), None, None);
+        let mut config = super::super::analyst::AnalystConfig::default();
+        config.strategy.trend_sma_period = 200;
+        let strategy = StrategyFactory::create(StrategyMode::SMC, &config);
+        let mut context = SymbolContext::new(
+            config,
+            strategy,
+            Arc::new(StaticWinRateProvider::new(0.5)),
+            vec![Timeframe::FifteenMin],
+        );
+        let end = chrono::DateTime::from_timestamp(1_750_000_500, 0).unwrap();
+
+        service.warmup_context(&mut context, "BTC/USD", end).await;
+
+        let requests = market.0.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "15Min");
+        // 220 bars of 15 minutes for a 200-period trend average.
+        assert!(requests[0].1 >= 220 * 15, "window {} min", requests[0].1);
+        // The bar opening at `end` is the first live bar: it must not be seen twice.
+        assert!(
+            context
+                .candle_history
+                .iter()
+                .all(|c| c.timestamp < end.timestamp_millis())
+        );
     }
 }

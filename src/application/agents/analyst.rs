@@ -94,8 +94,8 @@ impl Analyst {
             ),
         );
 
-        // Extract enabled timeframes from config (will be passed from system.rs)
-        // For now, default to primary timeframe only to maintain backward compatibility
+        // The candle aggregator builds one-minute candles, whatever PRIMARY_TIMEFRAME says.
+        // Callers that feed other candles must use `with_candle_timeframe`.
         let enabled_timeframes = vec![crate::domain::market::timeframe::Timeframe::OneMin];
 
         // Initialize WarmupService
@@ -168,6 +168,16 @@ impl Analyst {
             market_data_online: true, // Default to true, will be updated by run loop
             agent_registry: dependencies.agent_registry,
         }
+    }
+
+    /// Declare the size of the candles this analyst is fed with (one minute by default).
+    /// Indicators are warmed up and volatility is annualized accordingly.
+    pub fn with_candle_timeframe(
+        mut self,
+        timeframe: crate::domain::market::timeframe::Timeframe,
+    ) -> Self {
+        self.enabled_timeframes = vec![timeframe];
+        self
     }
 
     #[doc(hidden)]
@@ -353,7 +363,7 @@ impl Analyst {
                                    context.config.strategy.fast_sma_period != self.config.strategy.fast_sma_period ||
                                    context.config.strategy.slow_sma_period != self.config.strategy.slow_sma_period {
                                      warn!("Analyst: Structural config change detected. Re-initializing Feature Service.");
-                                     context.feature_service = Box::new(crate::application::monitoring::feature_engineering_service::TechnicalFeatureEngineeringService::new(&self.config));
+                                     context.feature_service = Box::new(crate::application::monitoring::feature_engineering_service::TechnicalFeatureEngineeringService::with_timeframe(&self.config, context.candle_timeframe()));
                                 }
                             }
                         }

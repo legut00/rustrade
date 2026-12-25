@@ -3,6 +3,7 @@ use crate::application::market_data::statistical_features::{
     calculate_hurst_exponent, calculate_skewness,
 };
 use crate::application::risk_management::volatility::calculate_realized_volatility;
+use crate::domain::market::timeframe::Timeframe;
 use crate::domain::ports::FeatureEngineeringService;
 use crate::domain::trading::types::{Candle, FeatureSet};
 use rust_decimal::Decimal;
@@ -123,6 +124,9 @@ impl ManualAdx {
     }
 }
 
+/// Minutes in a 365-day year (markets that never close).
+const MINUTES_PER_YEAR: f64 = 525_600.0;
+
 pub struct TechnicalFeatureEngineeringService {
     rsi: RelativeStrengthIndex,
     macd: MovingAverageConvergenceDivergence,
@@ -134,6 +138,8 @@ pub struct TechnicalFeatureEngineeringService {
     ema_fast: ExponentialMovingAverage,
     ema_slow: ExponentialMovingAverage,
     adx: ManualAdx,
+    /// Candles per year, used to annualize the realized volatility.
+    periods_per_year: f64,
     /// Price history kept in Decimal until conversion for statistical functions (hurst, skewness, volatility).
     price_history: VecDeque<Decimal>,
     /// Volume history for VWAP and Volume EMA
@@ -141,7 +147,13 @@ pub struct TechnicalFeatureEngineeringService {
 }
 
 impl TechnicalFeatureEngineeringService {
+    /// Service fed with one-minute candles.
     pub fn new(config: &AnalystConfig) -> Self {
+        Self::with_timeframe(config, Timeframe::OneMin)
+    }
+
+    /// Service fed with candles of the given timeframe, used to annualize volatility.
+    pub fn with_timeframe(config: &AnalystConfig, timeframe: Timeframe) -> Self {
         Self {
             rsi: RelativeStrengthIndex::new(config.strategy.rsi_period).unwrap_or_else(|_| {
                 RelativeStrengthIndex::new(14).expect("RSI default period 14 must be valid")
@@ -184,6 +196,7 @@ impl TechnicalFeatureEngineeringService {
                     ExponentialMovingAverage::new(20).expect("EMA 20 default period must be valid")
                 }),
             adx: ManualAdx::new(config.strategy.adx_period),
+            periods_per_year: MINUTES_PER_YEAR / timeframe.to_minutes() as f64,
             price_history: VecDeque::with_capacity(200),
             volume_history: VecDeque::with_capacity(200),
         }
@@ -273,7 +286,7 @@ impl FeatureEngineeringService for TechnicalFeatureEngineeringService {
 
         // Realized Volatility
         let realized_volatility = if prices_vec.len() >= 20 {
-            calculate_realized_volatility(&prices_vec, 525600.0) // 1 minute candles -> 525600 minutes/year
+            calculate_realized_volatility(&prices_vec, self.periods_per_year)
         } else {
             None
         };
@@ -566,5 +579,31 @@ mod tests {
         }
 
         assert_eq!(service.volume_history.len(), 100);
+    }
+
+    #[test]
+    fn realized_volatility_is_annualized_with_the_bar_size() {
+        let config = AnalystConfig::default();
+        let mut one_min = TechnicalFeatureEngineeringService::new(&config);
+        let mut four_hour =
+            TechnicalFeatureEngineeringService::with_timeframe(&config, Timeframe::FourHour);
+        let (mut a, mut b) = (None, None);
+        for i in 0..40 {
+            let price = if i % 2 == 0 { dec!(100) } else { dec!(101) };
+            let candle = Candle {
+                symbol: "BTC/USD".to_string(),
+                open: price,
+                high: price,
+                low: price,
+                close: price,
+                volume: dec!(1),
+                timestamp: i * 60_000,
+            };
+            a = one_min.update(&candle).realized_volatility;
+            b = four_hour.update(&candle).realized_volatility;
+        }
+        let ratio = (a.unwrap() / b.unwrap()).to_f64().unwrap();
+        // Same returns, bars 240 times longer: volatility is sqrt(240) times smaller.
+        assert!((ratio - 240f64.sqrt()).abs() < 1e-6, "ratio {ratio}");
     }
 }

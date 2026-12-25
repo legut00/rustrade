@@ -66,6 +66,16 @@ pub struct SymbolContext {
     pub sentiment_history: VecDeque<Decimal>,
 }
 
+/// The first enabled timeframe is the size of the candles fed to the context.
+fn base_timeframe(
+    enabled: &[crate::domain::market::timeframe::Timeframe],
+) -> crate::domain::market::timeframe::Timeframe {
+    enabled
+        .first()
+        .copied()
+        .unwrap_or(crate::domain::market::timeframe::Timeframe::OneMin)
+}
+
 impl SymbolContext {
     /// Create a new symbol context with the given configuration and strategy.
     ///
@@ -73,7 +83,8 @@ impl SymbolContext {
     /// * `config` - Trading configuration for this symbol
     /// * `strategy` - Trading strategy to use
     /// * `win_rate_provider` - Provider for historical win rate data
-    /// * `enabled_timeframes` - List of timeframes to track for multi-timeframe analysis
+    /// * `enabled_timeframes` - Timeframes to track; the first one is the size of the candles
+    ///   passed to [`Self::update`]
     pub fn new(
         config: crate::application::agents::analyst_config::AnalystConfig,
         strategy: Arc<dyn TradingStrategy>,
@@ -84,7 +95,10 @@ impl SymbolContext {
         use rust_decimal_macros::dec;
 
         Self {
-            feature_service: Box::new(TechnicalFeatureEngineeringService::new(&config)),
+            feature_service: Box::new(TechnicalFeatureEngineeringService::with_timeframe(
+                &config,
+                base_timeframe(&enabled_timeframes),
+            )),
             signal_generator: SignalGenerator::new(),
             position_manager: PositionManager::new(),
             strategy,
@@ -175,6 +189,11 @@ impl SymbolContext {
         self.last_features.ofi = Some(self.ofi_value);
         self.last_features.cumulative_delta = Some(self.cumulative_delta.value);
         self.last_features.spread_bps = Some(self.config.strategy.spread_bps);
+    }
+
+    /// Size of the candles this context is updated with.
+    pub fn candle_timeframe(&self) -> crate::domain::market::timeframe::Timeframe {
+        base_timeframe(&self.enabled_timeframes)
     }
 
     /// Get the primary symbol for this context.
